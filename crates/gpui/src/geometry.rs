@@ -1744,7 +1744,7 @@ impl Bounds<DevicePixels> {
 /// assert_eq!(edges.bottom, 30.0);
 /// assert_eq!(edges.left, 40.0);
 /// ```
-#[derive(Refineable, Clone, Default, Debug, Eq, PartialEq)]
+#[derive(Refineable, Clone, Default, Debug, Eq, PartialEq, Hash)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct Edges<T: Clone + Debug + Default + PartialEq> {
@@ -2308,7 +2308,7 @@ impl Anchor {
 /// Represents the corners of a box in a 2D space, such as border radius.
 ///
 /// Each field represents the size of the corner on one side of the box: `top_left`, `top_right`, `bottom_right`, and `bottom_left`.
-#[derive(Refineable, Clone, Default, Debug, Eq, PartialEq)]
+#[derive(Refineable, Clone, Default, Debug, Eq, PartialEq, Hash)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct Corners<T: Clone + Debug + Default + PartialEq> {
@@ -3261,6 +3261,12 @@ impl PartialEq for ScaledPixels {
 }
 
 impl Eq for ScaledPixels {}
+
+impl std::hash::Hash for ScaledPixels {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        canonical_float_bits(self.0).hash(state);
+    }
+}
 
 impl PartialOrd for ScaledPixels {
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {

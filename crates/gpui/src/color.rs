@@ -743,7 +743,7 @@ impl<'de> Deserialize<'de> for Hsla {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema, Hash)]
 #[repr(C)]
 pub(crate) enum BackgroundTag {
     Solid = 0,
@@ -757,7 +757,7 @@ pub(crate) enum BackgroundTag {
 /// References:
 /// - <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>
 /// - <https://www.w3.org/TR/css-color-4/#typedef-color-space>
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema, Hash)]
 #[repr(C)]
 pub enum ColorSpace {
     #[default]
@@ -833,6 +833,25 @@ impl PartialEq for Background {
 }
 
 impl Eq for Background {}
+
+impl Hash for Background {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            tag,
+            color_space,
+            solid,
+            gradient_angle_or_pattern_height,
+            colors,
+            pad,
+        } = self;
+        tag.hash(state);
+        color_space.hash(state);
+        solid.hash(state);
+        canonical_float_bits(*gradient_angle_or_pattern_height).hash(state);
+        colors.hash(state);
+        pad.hash(state);
+    }
+}
 impl Default for Background {
     fn default() -> Self {
         Self {
@@ -920,6 +939,14 @@ impl PartialEq for LinearColorStop {
         let Self { color, percentage } = self;
         *color == other.color
             && canonical_float_bits(*percentage) == canonical_float_bits(other.percentage)
+    }
+}
+
+impl Hash for LinearColorStop {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self { color, percentage } = self;
+        color.hash(state);
+        canonical_float_bits(*percentage).hash(state);
     }
 }
 

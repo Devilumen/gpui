@@ -1,9 +1,11 @@
-use std::{collections::VecDeque, hash::Hasher, slice};
+use std::{
+    collections::VecDeque,
+    hash::{Hash, Hasher},
+};
 
 use gpui::{
-    AtlasTile, Bounds, ContentMask, MonochromeSprite, PathCurve, PathPaint, PathTile,
-    PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite,
-    TransformationMatrix, Underline,
+    AtlasTile, Bounds, ContentMask, MonochromeSprite, PolychromeSprite, PrimitiveBatch, Quad,
+    ScaledPixels, Scene, Shadow, SubpixelSprite, TransformationMatrix, Underline,
 };
 use rustc_hash::FxHasher;
 
@@ -141,17 +143,17 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                 painted.extend(scene.shadows[range].iter().map(|shadow| Painted {
                     key: key(
                         0,
-                        &[Shadow {
+                        &Shadow {
                             order: 0,
                             ..*shadow
-                        }],
+                        },
                     ),
                     region: Region::painted(&shadow.bounds, &shadow.content_mask),
                 }))
             }
             PrimitiveBatch::Quads(range) => {
                 painted.extend(scene.quads[range].iter().map(|quad| Painted {
-                    key: key(1, &[Quad { order: 0, ..*quad }]),
+                    key: key(1, &Quad { order: 0, ..*quad }),
                     region: Region::painted(&quad.bounds, &quad.content_mask),
                 }))
             }
@@ -169,10 +171,10 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                 painted.extend(scene.underlines[range].iter().map(|underline| Painted {
                     key: key(
                         3,
-                        &[Underline {
+                        &Underline {
                             order: 0,
                             ..*underline
-                        }],
+                        },
                     ),
                     region: Region::painted(&underline.bounds, &underline.content_mask),
                 }))
@@ -183,10 +185,10 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                     .map(|sprite| Painted {
                         key: key(
                             4,
-                            &[MonochromeSprite {
+                            &MonochromeSprite {
                                 order: 0,
                                 ..*sprite
-                            }],
+                            },
                         ),
                         region: sprite_region(
                             &sprite.bounds,
@@ -199,10 +201,10 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                 painted.extend(scene.subpixel_sprites[range].iter().map(|sprite| Painted {
                     key: key(
                         5,
-                        &[SubpixelSprite {
+                        &SubpixelSprite {
                             order: 0,
                             ..*sprite
-                        }],
+                        },
                     ),
                     region: sprite_region(
                         &sprite.bounds,
@@ -217,10 +219,10 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                     .map(|sprite| Painted {
                         key: key(
                             6,
-                            &[PolychromeSprite {
+                            &PolychromeSprite {
                                 order: 0,
                                 ..*sprite
-                            }],
+                            },
                         ),
                         region: Region::painted(&sprite.bounds, &sprite.content_mask),
                     }),
@@ -247,27 +249,10 @@ fn sprite_region(
     }
 }
 
-/// Primitives that are uploaded to the GPU as they are.
-trait Instance: Copy {}
-
-impl Instance for Shadow {}
-impl Instance for Quad {}
-impl Instance for PathPaint {}
-impl Instance for PathCurve {}
-impl Instance for PathTile {}
-impl Instance for Underline {}
-impl Instance for MonochromeSprite {}
-impl Instance for SubpixelSprite {}
-impl Instance for PolychromeSprite {}
-
-fn key<T: Instance>(seed: u64, instances: &[T]) -> u64 {
-    // SAFETY: every `Instance` is a struct shared with the shaders, which has no
-    // implicit padding, so all of its bytes are initialized.
-    let bytes =
-        unsafe { slice::from_raw_parts(instances.as_ptr().cast::<u8>(), size_of_val(instances)) };
+fn key(seed: u64, primitive: &impl Hash) -> u64 {
     let mut hasher = FxHasher::default();
-    hasher.write_u64(seed);
-    hasher.write(bytes);
+    seed.hash(&mut hasher);
+    primitive.hash(&mut hasher);
     hasher.finish()
 }
 

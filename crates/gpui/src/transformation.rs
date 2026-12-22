@@ -3,7 +3,10 @@ use crate::{
     linear, point, px, quadratic, radians, size, turns,
 };
 use gpui_util::canonical_float_bits;
-use std::time::Duration;
+use std::{
+    hash::{Hash, Hasher},
+    time::Duration,
+};
 
 /// A data type representing a 2 dimensional transformation that can be applied to an element.
 #[derive(Debug, Clone, Copy)]
@@ -28,6 +31,19 @@ impl PartialEq for TransformationMatrix {
                 .rotation_scale
                 .map(|row| row.map(canonical_float_bits))
             && translation.map(canonical_float_bits) == other.translation.map(canonical_float_bits)
+    }
+}
+
+impl Hash for TransformationMatrix {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            rotation_scale,
+            translation,
+        } = self;
+        rotation_scale
+            .map(|row| row.map(canonical_float_bits))
+            .hash(state);
+        translation.map(canonical_float_bits).hash(state);
     }
 }
 

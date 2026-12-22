@@ -12,7 +12,11 @@ pub use lyon_path::math::Transform;
 pub use lyon_path::{FillRule, LineCap, LineJoin};
 
 use crate::{Pixels, Point, point, px};
-use std::sync::Arc;
+use gpui_util::canonical_float_bits;
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 /// Style of the PathBuilder
 pub enum PathStyle {
@@ -410,6 +414,59 @@ pub struct PathTile {
     pub reference: Point<f32>,
     pub curves_top_left: Point<f32>,
     pub curves_bottom_right: Point<f32>,
+}
+
+impl Hash for PathCurve {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            p0,
+            p1,
+            a,
+            b,
+            sign,
+            pad,
+        } = self;
+        for point in [p0, p1, a, b] {
+            hash_point(point, state);
+        }
+        canonical_float_bits(*sign).hash(state);
+        pad.hash(state);
+    }
+}
+
+impl Hash for PathTile {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            paint,
+            curve_start,
+            curve_count,
+            backdrop,
+            top_left,
+            bottom_right,
+            reference,
+            curves_top_left,
+            curves_bottom_right,
+        } = self;
+        paint.hash(state);
+        curve_start.hash(state);
+        curve_count.hash(state);
+        backdrop.hash(state);
+        for point in [
+            top_left,
+            bottom_right,
+            reference,
+            curves_top_left,
+            curves_bottom_right,
+        ] {
+            hash_point(point, state);
+        }
+    }
+}
+
+fn hash_point<H: Hasher>(point: &Point<f32>, state: &mut H) {
+    let Point { x, y } = point;
+    canonical_float_bits(*x).hash(state);
+    canonical_float_bits(*y).hash(state);
 }
 
 /// A filled path, ready to paint. Build one with [`PathBuilder`].

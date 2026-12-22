@@ -10,6 +10,7 @@ pub use composite::{CompositeCounters, CompositeGroup, CompositePath};
 pub use composite::{CompositeImage, max_channel_delta};
 
 use bounds_tree::BoundsTree;
+use gpui_util::canonical_float_bits;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +20,14 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    borrow::Cow, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
+    borrow::Cow,
+    collections::VecDeque,
+    fmt::Debug,
+    hash::{Hash, Hasher},
+    iter::Peekable,
+    ops::Range,
+    rc::Rc,
+    slice,
     time::Duration,
 };
 
@@ -29,7 +37,7 @@ pub type DrawOrder = u32;
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
 /// rendered. Currently, only rectangular content masks are supported, but we give the mask its own type
 /// to leave room to support more complex shapes in the future.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
     /// The bounds
@@ -55,7 +63,7 @@ impl ContentMask<Pixels> {
 /// compiler-inserted padding bytes, which would be undefined behavior to
 /// reinterpret as `&[u8]` when writing instance buffers. Guaranteed to be
 /// `0` or `1` by construction; shaders read it as a `u32`/`uint`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct PaddedBool32(u32);
 
@@ -1374,7 +1382,7 @@ impl PrimitiveBatch {
     }
 }
 
-#[derive(Default, Debug, Copy, Clone)]
+#[derive(Default, Debug, Copy, Clone, Hash)]
 #[cfg_attr(test, derive(PartialEq))]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -1395,7 +1403,7 @@ impl From<Quad> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Hash)]
 #[cfg_attr(test, derive(PartialEq))]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -1418,7 +1426,7 @@ impl From<Underline> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Hash)]
 #[cfg_attr(test, derive(PartialEq))]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -1452,7 +1460,7 @@ pub enum BorderStyle {
     Dashed = 1,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
@@ -1469,7 +1477,7 @@ pub struct MonochromeSprite {
 ///
 /// A single `u32` so it fits the sprite's existing padding and leaves the
 /// instance layout unchanged on every backend; renderers ignore it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct SpriteAnimationId(u32);
 
@@ -1517,7 +1525,7 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
@@ -1548,6 +1556,29 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+}
+
+impl Hash for PolychromeSprite {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            order,
+            pad,
+            tile,
+            grayscale,
+            opacity,
+            bounds,
+            content_mask,
+            corner_radii,
+        } = self;
+        order.hash(state);
+        pad.hash(state);
+        tile.hash(state);
+        grayscale.hash(state);
+        canonical_float_bits(*opacity).hash(state);
+        bounds.hash(state);
+        content_mask.hash(state);
+        corner_radii.hash(state);
+    }
 }
 
 impl From<PolychromeSprite> for Primitive {
@@ -1677,7 +1708,7 @@ impl From<PaintNativeView> for Primitive {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Hash)]
 #[cfg_attr(test, derive(PartialEq))]
 #[repr(C)]
 #[expect(missing_docs)]
