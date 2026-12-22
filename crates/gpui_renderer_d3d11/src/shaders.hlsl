@@ -72,10 +72,9 @@ struct PreparedBackground {
     nointerpolation float4 color1: COLOR2;
     nointerpolation uint tag: TEXCOORD2;
     nointerpolation uint color_space: TEXCOORD5;
-    // A linear gradient's direction and the center of its bounds
-    nointerpolation float4 gradient_axis: TEXCOORD6;
-    // A linear gradient's length, and where its two stops are along it
-    nointerpolation float3 gradient_stops: TEXCOORD7;
+    // Where a position is between a linear gradient's two stops, from 0 to 1, is
+    // dot(gradient_axis.xy, position) + gradient_axis.z.
+    nointerpolation float3 gradient_axis: TEXCOORD6;
 };
 
 struct AtlasTextureId {
@@ -363,8 +362,7 @@ PreparedBackground prepare_background(Background background, Bounds bounds) {
     output.tag = background.tag;
     output.color1 = float4(0.0, 0.0, 0.0, 0.0);
     output.color_space = background.color_space;
-    output.gradient_axis = float4(0.0, 0.0, 0.0, 0.0);
-    output.gradient_stops = float3(0.0, 0.0, 0.0);
+    output.gradient_axis = float3(0.0, 0.0, 0.0);
 
     if (background.tag == 1) {
         output.color0 = hsla_to_rgba(background.colors[0].color);
@@ -379,9 +377,14 @@ PreparedBackground prepare_background(Background background, Bounds bounds) {
         float radians = (fmod(background.gradient_angle_or_pattern_height, 360.0) - 90.0)
             * (M_PI_F / 180.0);
         float2 direction = float2(cos(radians), sin(radians));
-        output.gradient_axis = float4(direction, bounds.origin + bounds.size * 0.5);
-        output.gradient_stops = float3(dot(abs(direction), bounds.size),
-            background.colors[0].percentage, background.colors[1].percentage);
+        float extent = dot(abs(direction), bounds.size);
+        float center = dot(direction, bounds.origin + bounds.size * 0.5);
+        float start = center + (background.colors[0].percentage - 0.5) * extent;
+        float end = center + (background.colors[1].percentage - 0.5) * extent;
+        // A hard edge if the second stop isn't after the first one.
+        end = max(start, end);
+        start = min(start, end - 0.01);
+        output.gradient_axis = float3(direction, -start) / (end - start);
     } else {
         output.color0 = hsla_to_rgba(background.solid);
     }
@@ -390,31 +393,19 @@ PreparedBackground prepare_background(Background background, Bounds bounds) {
 }
 
 // Ordered (Bayer 4x4) dither threshold, remapped to [-1, +1].
+// Written without shifts and unsigned integers, which are slow on WARP.
 float dither_offset(float2 position) {
-    uint2 cell = uint2(position) & 3u;
-    uint z = cell.x ^ cell.y;
-    uint threshold = ((z & 1u) << 3)
-        | ((cell.y & 1u) << 2)
-        | (z & 2u)
-        | ((cell.y & 2u) >> 1);
-    return (float(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
+    int2 cell = int2(position);
+    int z = cell.x ^ cell.y;
+    return ((z & 1) != 0 ? 1.0 : 0.0)
+        + ((cell.y & 1) != 0 ? 0.5 : 0.0)
+        + ((z & 2) != 0 ? 0.25 : 0.0)
+        + ((cell.y & 2) != 0 ? 0.125 : 0.0)
+        - 0.9375;
 }
 
 float4 linear_gradient_color(PreparedBackground prepared, float2 position) {
-    float2 direction = prepared.gradient_axis.xy;
-    float2 center = prepared.gradient_axis.zw;
-    float extent = prepared.gradient_stops.x;
-    float t = 0.0;
-    if (extent > 0.0) {
-        float progress = 0.5 + dot(position - center, direction) / extent;
-        float start = prepared.gradient_stops.y;
-        float end = prepared.gradient_stops.z;
-        if (end > start) {
-            t = saturate((progress - start) / (end - start));
-        } else {
-            t = step(start, progress);
-        }
-    }
+    float t = saturate(dot(prepared.gradient_axis.xy, position) + prepared.gradient_axis.z);
     float4 color = lerp(prepared.color0, prepared.color1, t);
     [branch] if (prepared.color_space == 1) {
         color = oklab_to_srgb(color);

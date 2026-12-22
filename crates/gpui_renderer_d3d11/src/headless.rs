@@ -405,7 +405,7 @@ mod tests {
     }
 
     /// Rectangles skip the shader's work on corners and borders. An invisibly small corner
-    /// radius makes the same rectangle take the long way.
+    /// radius makes the same rectangle take the long way. The two may round differently.
     #[test]
     fn gradients_look_the_same_with_and_without_the_shortcut_for_rectangles() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
@@ -439,13 +439,41 @@ mod tests {
                     )
                     .color_space(color_space);
                     let rectangle = render(background, 0.0)?;
+                    let long_way = render(background, 1e-6)?;
+                    let mut channels = rectangle.as_bytes().iter().zip(long_way.as_bytes());
                     assert!(
-                        rectangle == render(background, 1e-6)?,
+                        channels.all(|(a, b)| a.abs_diff(*b) <= 1),
                         "{angle} degrees, {color_space:?}, stops at {start} and {end}"
                     );
                     assert!(rectangle != render(gpui::red().into(), 0.0)?);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gradients_change_color_between_their_stops() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let mut red_at = |stops: (f32, f32), columns: [usize; 4]| -> Result<[u8; 4]> {
+            let mut quad = solid_quad(0.0, 0.0, 100.0, 1.0, gpui::red());
+            quad.background = gpui::linear_gradient(
+                90.0,
+                gpui::linear_color_stop(gpui::black(), stops.0),
+                gpui::linear_color_stop(gpui::red(), stops.1),
+            );
+            let image =
+                renderer.render_scene_to_image(&scene(&[quad.into()]), device_size(100, 1))?;
+            Ok(columns.map(|column| image.pixels()[column][2]))
+        };
+        let [start, near_start, near_end, end] = red_at((0.2, 0.6), [19, 30, 50, 60])?;
+        assert!(start <= 1 && end >= 252);
+        // The centers of these pixels are 10.5 and 30.5 pixels into the 40 between the stops.
+        assert!(near_start.abs_diff(67) <= 3 && near_end.abs_diff(194) <= 3);
+        for stops in [(0.5, 0.5), (0.5, 0.3)] {
+            let [first, before, after, last] = red_at(stops, [0, 49, 50, 99])?;
+            assert!(first <= 1 && before <= 1, "{stops:?}");
+            assert!(after >= 252 && last >= 252, "{stops:?}");
         }
         Ok(())
     }
