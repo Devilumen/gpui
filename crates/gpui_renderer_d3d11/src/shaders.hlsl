@@ -559,10 +559,12 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
 }
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
-    [branch] if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        [branch] if (input.background.tag == 0u) {
-            return input.background.color0;
-        }
+    bool simple = (input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
+    // Not nested, or WARP spends more on every pixel of a solid rectangle.
+    [branch] if (simple && input.background.tag == 0u) {
+        return input.background.color0;
+    }
+    [branch] if (simple) {
         return linear_gradient_color(input.background, input.position.xy);
     }
 
