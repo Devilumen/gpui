@@ -469,7 +469,7 @@ impl WgpuContext {
                 label: Some("gpui_device"),
                 required_features,
                 required_limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints: Self::device_memory_hints(),
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 default_queue: wgpu::QueueDescriptor::default(),
@@ -483,6 +483,12 @@ impl WgpuContext {
             dual_source_blending,
             color_atlas_texture_format,
         ))
+    }
+
+    pub(crate) fn device_memory_hints() -> wgpu::MemoryHints {
+        wgpu::MemoryHints::Manual {
+            suballocated_device_memory_block_size: (4 * 1024 * 1024)..(64 * 1024 * 1024),
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -999,5 +1005,40 @@ mod tests {
             parse_pci_id(&format!("{:#x}", 0x1234)).unwrap(),
             parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
         );
+    }
+
+    #[test]
+    fn device_memory_hints_use_4_mib_initial_suballocation_blocks() {
+        assert_eq!(
+            super::WgpuContext::device_memory_hints(),
+            wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(64 * 1024 * 1024),
+            }
+        );
+        #[cfg(not(target_family = "wasm"))]
+        if let Ok((context, _)) = super::WgpuContext::create_headless() {
+            let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("suballocation_block_probe"),
+                size: 64 * 1024,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if let Some(report) = context.device.generate_allocator_report() {
+                assert!(!report.blocks.is_empty());
+                assert!(
+                    report
+                        .blocks
+                        .iter()
+                        .all(|block| block.size <= 4 * 1024 * 1024),
+                    "expected initial suballocation blocks <= 4 MiB, got {:?}",
+                    report
+                        .blocks
+                        .iter()
+                        .map(|block| block.size)
+                        .collect::<Vec<_>>()
+                );
+            }
+            drop(buffer);
+        }
     }
 }

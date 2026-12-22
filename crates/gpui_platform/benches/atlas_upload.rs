@@ -32,17 +32,24 @@ struct Batch<'a> {
 }
 
 fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
-    assert!(cfg!(target_os = "macos"), "this benchmark requires Metal");
-    assert!(!cfg!(debug_assertions), "use --profile release-fast");
+    assert!(!cfg!(debug_assertions), "use cargo bench");
     let mut group = criterion.benchmark_group("atlas_upload");
     for (kind, format) in [
         (AtlasTextureKind::Monochrome, "a8"),
         (AtlasTextureKind::Polychrome, "bgra8"),
     ] {
-        for (width, height, count) in [(1, 1, 128), (3, 2, 128), (16, 16, 128), (256, 256, 8)] {
+        for (width, height, count) in [
+            (1, 1, 128),
+            (3, 2, 128),
+            (16, 16, 128),
+            (64, 64, 100),
+            (256, 256, 8),
+        ] {
             let dimensions = size(DevicePixels(width), DevicePixels(height));
-            let mut fixture = Fixture::new(kind, dimensions, count).expect("create Metal fixture");
-            fixture.validate_pixels().expect("validate atlas pixels");
+            let mut fixture = Fixture::new(kind, dimensions, count).expect("create atlas fixture");
+            fixture
+                .validate_pixels(kind)
+                .expect("validate atlas pixels");
             group.throughput(Throughput::Elements(count as u64));
             for (misses, mode) in [(true, "miss"), (false, "hit")] {
                 let report = MetricReport::new();
@@ -62,6 +69,15 @@ fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
                         BatchSize::PerIteration,
                     );
                     report.record_sample(iterations * count as u64);
+                    if !cfg!(target_os = "macos") {
+                        fixture
+                            .renderer
+                            .render_scene_to_image(
+                                &Scene::default(),
+                                size(DevicePixels(1), DevicePixels(1)),
+                            )
+                            .expect("drain queued atlas uploads");
+                    }
                 });
                 eprintln!("{mode}_{format}/{width}x{height}: secondary metrics per atlas lookup");
                 report.print("  ");
@@ -73,7 +89,8 @@ fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
 
 impl Fixture {
     fn new(kind: AtlasTextureKind, dimensions: Size<DevicePixels>, count: usize) -> Result<Self> {
-        let renderer = gpui_platform::current_headless_renderer()?.context("Metal unavailable")?;
+        let renderer = gpui_platform::current_headless_renderer()?
+            .context("this platform has no headless renderer")?;
         let atlas = renderer.sprite_atlas();
         Ok(Self {
             renderer,
@@ -122,7 +139,39 @@ impl Fixture {
         })
     }
 
-    fn validate_pixels(&mut self) -> Result<()> {
+    fn white_mask_levels(&mut self, kind: AtlasTextureKind) -> Result<[u8; 256]> {
+        let mut levels = std::array::from_fn(|value| value as u8);
+        if kind != AtlasTextureKind::Monochrome || cfg!(target_os = "macos") {
+            return Ok(levels);
+        }
+        let dimensions = size(DevicePixels(256), DevicePixels(1));
+        let key = AtlasKey::Svg(RenderSvgParams {
+            path: "atlas-upload-alpha-ramp".into(),
+            size: dimensions,
+        });
+        let tile = self
+            .atlas
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((dimensions, Cow::Borrowed(&levels))))
+            })?
+            .context("missing alpha ramp")?;
+        let image = self
+            .renderer
+            .render_scene_to_image(&tile_scene(tile), dimensions)?;
+        self.atlas.remove(&key);
+        assert_eq!(image.pixels().len(), levels.len());
+        for (level, &[blue, green, red, alpha]) in levels.iter_mut().zip(image.pixels()) {
+            assert_eq!([blue, green, alpha], [red, red, 255]);
+            *level = red;
+        }
+        assert_eq!((levels[0], levels[255]), (0, 255));
+        assert!(levels.is_sorted());
+        assert!(levels.windows(2).all(|pair| pair[1] - pair[0] <= 3));
+        Ok(levels)
+    }
+
+    fn validate_pixels(&mut self, kind: AtlasTextureKind) -> Result<()> {
+        let levels = self.white_mask_levels(kind)?;
         let tiles = {
             let mut batch = self.prepare(true)?;
             batch.run()?;
@@ -134,13 +183,12 @@ impl Fixture {
                 .renderer
                 .render_scene_to_image(&scene, self.dimensions)?;
             match tile.texture_id.kind {
-                AtlasTextureKind::Monochrome => assert!(
-                    image
-                        .pixels()
-                        .iter()
-                        .copied()
-                        .eq(entry.bytes.iter().map(|&alpha| [alpha, alpha, alpha, 255]))
-                ),
+                AtlasTextureKind::Monochrome => assert!(image.pixels().iter().copied().eq(
+                    entry.bytes.iter().map(|&alpha| {
+                        let value = levels[usize::from(alpha)];
+                        [value, value, value, 255]
+                    })
+                )),
                 AtlasTextureKind::Polychrome => assert_eq!(image.as_bytes(), entry.bytes),
                 AtlasTextureKind::Subpixel => unreachable!(),
             }

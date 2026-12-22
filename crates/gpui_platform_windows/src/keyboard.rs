@@ -7,12 +7,12 @@ use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         GetKeyState, GetKeyboardLayoutNameW, GetKeyboardState, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC,
         MapVirtualKeyW, ToUnicode, VIRTUAL_KEY, VK_0, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7,
-        VK_8, VK_9, VK_ABNT_C1, VK_APPS, VK_BACK, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CAPITAL,
-        VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5,
-        VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16, VK_F17,
-        VK_F18, VK_F19, VK_F20, VK_F21, VK_F22, VK_F23, VK_F24, VK_HOME, VK_INSERT, VK_LCONTROL,
-        VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
-        VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS,
+        VK_8, VK_9, VK_A, VK_ABNT_C1, VK_APPS, VK_BACK, VK_BROWSER_BACK, VK_BROWSER_FORWARD,
+        VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4,
+        VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16,
+        VK_F17, VK_F18, VK_F19, VK_F20, VK_F21, VK_F22, VK_F23, VK_F24, VK_HOME, VK_INSERT,
+        VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3,
+        VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS,
         VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN,
         VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     },
@@ -130,6 +130,9 @@ impl WindowsKeyboardMapper {
         let mut vkey_to_key = FxHashMap::default();
         let mut vkey_to_shifted = FxHashMap::default();
         for vkey in CANDIDATE_VKEYS {
+            if let Some(key) = get_layout_key(*vkey) {
+                key_to_vkey.insert(key, (vkey.0, false));
+            }
             if let Some(key) = get_key_from_vkey(*vkey) {
                 key_to_vkey.insert(key.clone(), (vkey.0, false));
                 vkey_to_key.insert(vkey.0, key);
@@ -137,6 +140,9 @@ impl WindowsKeyboardMapper {
             let scan_code = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_VSC) };
             if scan_code == 0 {
                 continue;
+            }
+            if let Some(key) = get_layout_shifted_key(*vkey, scan_code) {
+                key_to_vkey.insert(key, (vkey.0, true));
             }
             if let Some(shifted_key) = get_shifted_key(*vkey, scan_code) {
                 key_to_vkey.insert(shifted_key.clone(), (vkey.0, true));
@@ -345,6 +351,10 @@ fn get_keystroke_key(
 }
 
 fn get_key_from_vkey(vkey: VIRTUAL_KEY) -> Option<String> {
+    get_layout_key(vkey).map(|key| latin_key(key, vkey, false))
+}
+
+fn get_layout_key(vkey: VIRTUAL_KEY) -> Option<String> {
     let key_data = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_CHAR) };
     if key_data == 0 {
         return None;
@@ -388,7 +398,32 @@ fn need_to_convert_to_shifted_key(vkey: VIRTUAL_KEY) -> bool {
 }
 
 fn get_shifted_key(vkey: VIRTUAL_KEY, scan_code: u32) -> Option<String> {
+    get_layout_shifted_key(vkey, scan_code).map(|key| latin_key(key, vkey, true))
+}
+
+fn get_layout_shifted_key(vkey: VIRTUAL_KEY, scan_code: u32) -> Option<String> {
     generate_key_char(vkey, scan_code, false, true, false)
+}
+
+/// Names a key by its US layout character when the active layout has no Latin letters.
+///
+/// Windows already reports letter keys as `a` to `z` on every layout, but the other keys follow
+/// the layout: without this, `ctrl-,` arrives as `ctrl-б` on a Russian keyboard. Latin layouts
+/// keep their own keys, such as `ö` in German.
+fn latin_key(key: String, vkey: VIRTUAL_KEY, shifted: bool) -> String {
+    if key.is_ascii() || is_latin_layout() {
+        return key;
+    }
+    match get_us_layout_key(vkey, shifted) {
+        Some(us_key) => us_key.to_string(),
+        None => key,
+    }
+}
+
+fn is_latin_layout() -> bool {
+    // SAFETY: Translating a virtual key only reads the active keyboard layout.
+    let scan_code = unsafe { MapVirtualKeyW(VK_A.0 as u32, MAPVK_VK_TO_VSC) };
+    generate_key_char(VK_A, scan_code, false, false, false).is_none_or(|key| key.is_ascii())
 }
 
 fn generate_key_char(
@@ -424,53 +459,43 @@ fn generate_key_char(
 }
 
 fn get_vkey_from_key_with_us_layout(key: &str) -> Option<(u16, bool)> {
-    match key {
-        // ` => VK_OEM_3
-        "`" => Some((VK_OEM_3.0, false)),
-        "~" => Some((VK_OEM_3.0, true)),
-        "1" => Some((VK_1.0, false)),
-        "!" => Some((VK_1.0, true)),
-        "2" => Some((VK_2.0, false)),
-        "@" => Some((VK_2.0, true)),
-        "3" => Some((VK_3.0, false)),
-        "#" => Some((VK_3.0, true)),
-        "4" => Some((VK_4.0, false)),
-        "$" => Some((VK_4.0, true)),
-        "5" => Some((VK_5.0, false)),
-        "%" => Some((VK_5.0, true)),
-        "6" => Some((VK_6.0, false)),
-        "^" => Some((VK_6.0, true)),
-        "7" => Some((VK_7.0, false)),
-        "&" => Some((VK_7.0, true)),
-        "8" => Some((VK_8.0, false)),
-        "*" => Some((VK_8.0, true)),
-        "9" => Some((VK_9.0, false)),
-        "(" => Some((VK_9.0, true)),
-        "0" => Some((VK_0.0, false)),
-        ")" => Some((VK_0.0, true)),
-        "-" => Some((VK_OEM_MINUS.0, false)),
-        "_" => Some((VK_OEM_MINUS.0, true)),
-        "=" => Some((VK_OEM_PLUS.0, false)),
-        "+" => Some((VK_OEM_PLUS.0, true)),
-        "[" => Some((VK_OEM_4.0, false)),
-        "{" => Some((VK_OEM_4.0, true)),
-        "]" => Some((VK_OEM_6.0, false)),
-        "}" => Some((VK_OEM_6.0, true)),
-        "\\" => Some((VK_OEM_5.0, false)),
-        "|" => Some((VK_OEM_5.0, true)),
-        ";" => Some((VK_OEM_1.0, false)),
-        ":" => Some((VK_OEM_1.0, true)),
-        "'" => Some((VK_OEM_7.0, false)),
-        "\"" => Some((VK_OEM_7.0, true)),
-        "," => Some((VK_OEM_COMMA.0, false)),
-        "<" => Some((VK_OEM_COMMA.0, true)),
-        "." => Some((VK_OEM_PERIOD.0, false)),
-        ">" => Some((VK_OEM_PERIOD.0, true)),
-        "/" => Some((VK_OEM_2.0, false)),
-        "?" => Some((VK_OEM_2.0, true)),
-        _ => None,
-    }
+    US_LAYOUT_KEYS.iter().find_map(|(vkey, base, shifted)| {
+        (key == *base || key == *shifted).then(|| (vkey.0, key == *shifted))
+    })
 }
+
+fn get_us_layout_key(vkey: VIRTUAL_KEY, shifted: bool) -> Option<&'static str> {
+    US_LAYOUT_KEYS
+        .iter()
+        .find(|(candidate, _, _)| *candidate == vkey)
+        .map(|(_, base, shifted_key)| if shifted { *shifted_key } else { *base })
+}
+
+/// The virtual keys whose characters depend on the layout, with their US characters without and
+/// with shift.
+const US_LAYOUT_KEYS: &[(VIRTUAL_KEY, &str, &str)] = &[
+    (VK_OEM_3, "`", "~"),
+    (VK_1, "1", "!"),
+    (VK_2, "2", "@"),
+    (VK_3, "3", "#"),
+    (VK_4, "4", "$"),
+    (VK_5, "5", "%"),
+    (VK_6, "6", "^"),
+    (VK_7, "7", "&"),
+    (VK_8, "8", "*"),
+    (VK_9, "9", "("),
+    (VK_0, "0", ")"),
+    (VK_OEM_MINUS, "-", "_"),
+    (VK_OEM_PLUS, "=", "+"),
+    (VK_OEM_4, "[", "{"),
+    (VK_OEM_6, "]", "}"),
+    (VK_OEM_5, "\\", "|"),
+    (VK_OEM_1, ";", ":"),
+    (VK_OEM_7, "'", "\""),
+    (VK_OEM_COMMA, ",", "<"),
+    (VK_OEM_PERIOD, ".", ">"),
+    (VK_OEM_2, "/", "?"),
+];
 
 const CANDIDATE_VKEYS: &[VIRTUAL_KEY] = &[
     VK_OEM_3,
@@ -501,11 +526,109 @@ const CANDIDATE_VKEYS: &[VIRTUAL_KEY] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::WindowsKeyboardMapper;
+    use super::{
+        WindowsKeyboardMapper, get_us_layout_key, get_vkey_from_key_with_us_layout,
+        parse_normal_key,
+    };
     use gpui::{Keystroke, Modifiers, PlatformKeyboardMapper};
+    use windows::{
+        Win32::{
+            Foundation::LPARAM,
+            UI::Input::KeyboardAndMouse::{
+                ActivateKeyboardLayout, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC,
+                MapVirtualKeyW, VIRTUAL_KEY, VK_3, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+                VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_PERIOD, VK_S,
+            },
+        },
+        core::{PCWSTR, w},
+    };
+
+    /// Makes a layout active for the calling thread.
+    fn activate_layout(id: PCWSTR) {
+        // SAFETY: `id` is a static, null-terminated layout identifier.
+        unsafe {
+            let layout = LoadKeyboardLayoutW(id, KLF_NOTELLSHELL).unwrap();
+            ActivateKeyboardLayout(layout, KLF_NOTELLSHELL).unwrap();
+        }
+    }
+
+    fn press(vkey: VIRTUAL_KEY, modifiers: Modifiers) -> Keystroke {
+        // SAFETY: Mapping a virtual key only reads the active keyboard layout.
+        let scan_code = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_VSC) };
+        parse_normal_key(vkey, LPARAM((scan_code as isize) << 16), modifiers)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn test_shortcuts_on_russian_layout() {
+        activate_layout(w!("00000419"));
+
+        for (vkey, key, shifted_key) in [
+            (VK_S, "s", "s"),
+            (VK_OEM_COMMA, ",", "<"),
+            (VK_OEM_PERIOD, ".", ">"),
+            (VK_OEM_4, "[", "{"),
+            (VK_OEM_6, "]", "}"),
+            (VK_OEM_1, ";", ":"),
+            (VK_OEM_7, "'", "\""),
+            (VK_OEM_3, "`", "~"),
+            // The layout's own ASCII characters stay.
+            (VK_OEM_2, ".", ","),
+            (VK_3, "3", "#"),
+        ] {
+            assert_eq!(press(vkey, Modifiers::control()).key, key);
+            assert_eq!(press(vkey, Modifiers::control_shift()).key, shifted_key);
+        }
+
+        // Typing still produces the layout's character.
+        let typed = press(VK_OEM_COMMA, Modifiers::none());
+        assert_eq!(typed.key_char.as_deref(), Some("б"));
+    }
+
+    #[test]
+    fn test_bindings_on_russian_layout() {
+        activate_layout(w!("00000419"));
+        let mapper = WindowsKeyboardMapper::new();
+
+        for (binding, vkey, use_key_equivalents) in [
+            ("ctrl-,", VK_OEM_COMMA, false),
+            ("ctrl-,", VK_OEM_COMMA, true),
+            ("ctrl-[", VK_OEM_4, false),
+            ("ctrl-[", VK_OEM_4, true),
+            // Bindings written with the layout's own letters keep working.
+            ("ctrl-б", VK_OEM_COMMA, false),
+            ("ctrl-х", VK_OEM_4, false),
+        ] {
+            let mapped =
+                mapper.map_key_equivalent(Keystroke::parse(binding).unwrap(), use_key_equivalents);
+            assert!(
+                press(vkey, Modifiers::control()).should_match(&mapped),
+                "{binding} with use_key_equivalents = {use_key_equivalents}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_us_layout_keys() {
+        for (key, vkey, shifted) in [
+            (",", VK_OEM_COMMA, false),
+            ("<", VK_OEM_COMMA, true),
+            ("#", VK_3, true),
+        ] {
+            assert_eq!(
+                get_vkey_from_key_with_us_layout(key),
+                Some((vkey.0, shifted))
+            );
+            assert_eq!(get_us_layout_key(vkey, shifted), Some(key));
+        }
+        assert_eq!(get_vkey_from_key_with_us_layout("a"), None);
+        assert_eq!(get_us_layout_key(VK_S, false), None);
+    }
 
     #[test]
     fn test_keyboard_mapper() {
+        activate_layout(w!("00000409"));
         let mapper = WindowsKeyboardMapper::new();
 
         // Normal case

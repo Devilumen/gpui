@@ -10,6 +10,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 use windows::Win32::{
     Foundation::{LPARAM, POINT, WPARAM},
     Graphics::Gdi::ClientToScreen,
+    System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MK_XBUTTON1},
     UI::{
         Input::KeyboardAndMouse::{GetCapture, VK_F8},
         WindowsAndMessaging::*,
@@ -54,10 +55,70 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
 }
 
 #[test]
+fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
+    let back = (XBUTTON1 as usize) << 16;
+    let (left, right, x1) = (
+        MK_LBUTTON.0 as usize,
+        MK_RBUTTON.0 as usize,
+        MK_XBUTTON1.0 as usize,
+    );
+    // Each step is a message, its `wParam`, and whether the window owns the capture afterwards.
+    // The flags in `wParam` name the buttons that are down after the message.
+    let sequences = [
+        vec![
+            (WM_LBUTTONDOWN, left, true),
+            (WM_RBUTTONDOWN, left | right, true),
+            (WM_RBUTTONUP, left, true),
+            (WM_LBUTTONUP, 0, false),
+        ],
+        vec![
+            (WM_LBUTTONDOWN, left, true),
+            (WM_RBUTTONDOWN, left | right, true),
+            (WM_LBUTTONUP, right, true),
+            (WM_RBUTTONUP, 0, false),
+        ],
+        vec![
+            (WM_LBUTTONDOWN, left, true),
+            (WM_XBUTTONDOWN, back | left | x1, true),
+            (WM_XBUTTONUP, back | left, true),
+            (WM_LBUTTONUP, 0, false),
+        ],
+        // Shift and control are reported in the same flags, but they aren't buttons.
+        vec![
+            (WM_LBUTTONDOWN, left, true),
+            (WM_LBUTTONUP, (MK_SHIFT | MK_CONTROL).0 as usize, false),
+        ],
+    ];
+    for steps in sequences {
+        let (expected, captured): (Vec<_>, Vec<_>) =
+            with_custom_title_bar(move |_, hwnd, _, _| {
+                steps
+                    .into_iter()
+                    .map(|(message, flags, expected)| {
+                        let position = LPARAM(64 | (80 << 16));
+                        // SAFETY: The HWND belongs to this UI thread. The messages contain only
+                        // packed integer coordinates and button flags.
+                        let captured = unsafe {
+                            SendMessageW(hwnd, message, Some(WPARAM(flags)), Some(position));
+                            GetCapture() == hwnd
+                        };
+                        ((message, expected), (message, captured))
+                    })
+                    .unzip()
+            })?;
+        assert_eq!(captured, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> anyhow::Result<()> {
     let (captured, released, events, scale) =
         with_custom_title_bar(|window, hwnd, _, platform| {
             let inner = platform.window_for_test(hwnd).unwrap();
+            let settings = &inner.system_settings().mouse_wheel_settings;
+            settings.wheel_scroll_lines.set(3);
+            settings.wheel_scroll_chars.set(3);
             let events = Rc::new(RefCell::new(Vec::new()));
             inner.state.callbacks.input.set(Some(Box::new({
                 let events = events.clone();
@@ -123,6 +184,52 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
         assert_eq!(other, 0.);
         assert_eq!(axis.signum(), sign);
     }
+    Ok(())
+}
+
+#[test]
+fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
+    let (events, height) = with_custom_title_bar(|window, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let lines = &inner
+            .system_settings()
+            .mouse_wheel_settings
+            .wheel_scroll_lines;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                if let PlatformInput::Scroll(event) = event {
+                    events.borrow_mut().push(event.delta);
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        for (setting, delta) in [(u32::MAX, 120i16), (u32::MAX, -60), (3, 60), (0, 120)] {
+            lines.set(setting);
+            let wheel = WPARAM((delta as u16 as usize) << 16);
+            // SAFETY: Only the hidden test window receives the packed wheel delta.
+            unsafe { SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel), Some(LPARAM(0))) };
+        }
+        (events.take(), window.viewport_size().height)
+    })?;
+    assert!(height > px(0.));
+    let [
+        ScrollDelta::Pixels(up),
+        ScrollDelta::Pixels(down),
+        ScrollDelta::Lines(lines),
+        ScrollDelta::Lines(disabled),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected wheel events: {events:?}")
+    };
+    assert_eq!(*up, point(px(0.), height));
+    assert_eq!(*down, point(px(0.), height * -0.5));
+    assert_eq!(*lines, point(0., 1.5));
+    assert_eq!(*disabled, point(0., 0.));
     Ok(())
 }
 

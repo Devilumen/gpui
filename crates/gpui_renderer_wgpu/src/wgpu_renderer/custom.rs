@@ -70,6 +70,38 @@ impl WgpuHeadlessRenderer {
             .group_targets
             .reclaim(&self.core.resources.device, true)
     }
+
+    #[cfg(test)]
+    pub fn instance_data_capacity(&self) -> u64 {
+        self.core.instance_data_capacity
+    }
+
+    #[cfg(test)]
+    pub fn instance_data_reallocation_count(&self) -> u64 {
+        self.core.instance_data_reallocations
+    }
+
+    #[cfg(test)]
+    pub fn path_scratch_capacity_bytes(&self) -> usize {
+        self.core.path_scratch.allocated_bytes()
+    }
+
+    #[cfg(test)]
+    pub fn depth_texture_bytes(&self) -> u64 {
+        self.core.depth_texture.as_ref().map_or(0, |depth| {
+            u64::from(depth.texture.width()) * u64::from(depth.texture.height()) * 4
+        })
+    }
+
+    #[cfg(test)]
+    pub fn cached_group_target_count(&self) -> usize {
+        self.core.group_targets.cached_target_count()
+    }
+
+    #[cfg(test)]
+    pub fn release_surface_attachments(&mut self) {
+        self.core.release_surface_attachments();
+    }
 }
 
 impl WgpuRendererCore {

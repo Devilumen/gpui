@@ -70,6 +70,11 @@ struct PreparedBackground {
     nointerpolation float4 color0: COLOR1;
     nointerpolation float4 color1: COLOR2;
     nointerpolation uint tag: TEXCOORD2;
+    nointerpolation uint color_space: TEXCOORD5;
+    // A linear gradient's direction and the center of its bounds
+    nointerpolation float4 gradient_axis: TEXCOORD6;
+    // A linear gradient's length, and where its two stops are along it
+    nointerpolation float3 gradient_stops: TEXCOORD7;
 };
 
 struct AtlasTextureId {
@@ -310,10 +315,13 @@ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
     return quad_sdf_impl(corner_center_to_point, corner_radius);
 }
 
-PreparedBackground prepare_background(Background background) {
+PreparedBackground prepare_background(Background background, Bounds bounds) {
     PreparedBackground output;
     output.tag = background.tag;
     output.color1 = float4(0.0, 0.0, 0.0, 0.0);
+    output.color_space = background.color_space;
+    output.gradient_axis = float4(0.0, 0.0, 0.0, 0.0);
+    output.gradient_stops = float3(0.0, 0.0, 0.0);
 
     if (background.tag == 1) {
         output.color0 = hsla_to_rgba(background.colors[0].color);
@@ -324,6 +332,13 @@ PreparedBackground prepare_background(Background background) {
             output.color0 = srgb_to_oklab(output.color0);
             output.color1 = srgb_to_oklab(output.color1);
         }
+        // -90 degrees to match the CSS gradient angle.
+        float radians = (fmod(background.gradient_angle_or_pattern_height, 360.0) - 90.0)
+            * (M_PI_F / 180.0);
+        float2 direction = float2(cos(radians), sin(radians));
+        output.gradient_axis = float4(direction, bounds.origin + bounds.size * 0.5);
+        output.gradient_stops = float3(dot(abs(direction), bounds.size),
+            background.colors[0].percentage, background.colors[1].percentage);
     } else {
         output.color0 = hsla_to_rgba(background.solid);
     }
@@ -342,6 +357,33 @@ float dither_offset(float2 position) {
     return (float(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+float4 linear_gradient_color(PreparedBackground prepared, float2 position) {
+    float2 direction = prepared.gradient_axis.xy;
+    float2 center = prepared.gradient_axis.zw;
+    float extent = prepared.gradient_stops.x;
+    float t = 0.0;
+    if (extent > 0.0) {
+        float progress = 0.5 + dot(position - center, direction) / extent;
+        float start = prepared.gradient_stops.y;
+        float end = prepared.gradient_stops.z;
+        if (end > start) {
+            t = saturate((progress - start) / (end - start));
+        } else {
+            t = step(start, progress);
+        }
+    }
+    float4 color = lerp(prepared.color0, prepared.color1, t);
+    [branch] if (prepared.color_space == 1) {
+        color = oklab_to_srgb(color);
+    }
+
+    // Dither to reduce banding in gradients (especially dark/alpha).
+    float dither = dither_offset(position);
+    color.rgb += dither * 1.0 / 255.0;
+    color.a   += dither * 1.5 / 255.0;
+    return color;
+}
+
 float4 background_color(PreparedBackground prepared, Background background, Bounds bounds,
                         float2 position) {
     float4 color = prepared.color0;
@@ -351,32 +393,7 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
 
     switch (prepared.tag) {
         case 1: {
-            // -90 degrees to match the CSS gradient angle.
-            float radians = (fmod(background.gradient_angle_or_pattern_height, 360.0) - 90.0)
-                * (M_PI_F / 180.0);
-            float2 direction = float2(cos(radians), sin(radians));
-            float extent = dot(abs(direction), bounds.size);
-            float t = 0.0;
-            if (extent > 0.0) {
-                float2 center = bounds.origin + bounds.size * 0.5;
-                float progress = 0.5 + dot(position - center, direction) / extent;
-                float start = background.colors[0].percentage;
-                float end = background.colors[1].percentage;
-                if (end > start) {
-                    t = saturate((progress - start) / (end - start));
-                } else {
-                    t = step(start, progress);
-                }
-            }
-            color = lerp(prepared.color0, prepared.color1, t);
-            if (background.color_space == 1) {
-                color = oklab_to_srgb(color);
-            }
-
-            // Dither to reduce banding in gradients (especially dark/alpha).
-            float dither = dither_offset(position);
-            color.rgb += dither * 1.0 / 255.0;
-            color.a   += dither * 1.5 / 255.0;
+            color = linear_gradient_color(prepared, position);
             break;
         }
         case 2: {
@@ -532,15 +549,21 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     output.position = device_position;
     output.position.z = quad_depth(quad_id);
     output.border_color = border_color;
-    bool simple = !is_shaped(quad) && quad.background.tag == 0u;
+    // Edges on whole pixels need no antialiasing.
+    bool aligned = all(frac(quad.bounds.origin) == 0.0) && all(frac(quad.bounds.size) == 0.0);
+    bool simple = !is_shaped(quad)
+        && (quad.background.tag == 0u || (quad.background.tag == 1u && aligned));
     output.quad_id = quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
-    output.background = prepare_background(quad.background);
+    output.background = prepare_background(quad.background, quad.bounds);
     return output;
 }
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
-    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return input.background.color0;
+    [branch] if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+        [branch] if (input.background.tag == 0u) {
+            return input.background.color0;
+        }
+        return linear_gradient_color(input.background, input.position.xy);
     }
 
     Quad quad = quads[input.quad_id];
@@ -603,7 +626,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         straight_border_inner_corner_to_point.y < -antialias_threshold;
 
     // Fast path for points that must be part of the background
-    if (is_within_inner_straight_border && !is_near_rounded_corner) {
+    [branch] if (is_within_inner_straight_border && !is_near_rounded_corner) {
         return background;
     }
 
@@ -1052,7 +1075,7 @@ PathTileFragmentInput path_tile_vertex(uint vertex_id: SV_VertexID, uint tile_id
     output.position = to_device_position_impl(position);
     output.tile_id = tile_index;
     output.curve_box = float4(tile.curves_top_left, tile.curves_bottom_right);
-    output.background = prepare_background(paint.color);
+    output.background = prepare_background(paint.color, paint.bounds);
     return output;
 }
 

@@ -118,7 +118,9 @@ impl InstanceBufferPool {
 }
 
 mod custom;
+mod group_targets;
 pub use custom::BackdropBlur;
+use group_targets::GroupTargetPool;
 pub enum FrameEvent {
     Encoded { waited: f64, encoded: f64 },
     Completed { started: f64, ended: f64 },
@@ -163,6 +165,7 @@ pub struct MetalRenderer {
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    group_targets: GroupTargetPool,
 }
 
 impl MetalRenderer {
@@ -434,6 +437,7 @@ impl MetalRenderer {
             last_drawable_size: None,
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
+            group_targets: GroupTargetPool::new(),
         })
     }
 
@@ -712,6 +716,40 @@ impl MetalRenderer {
     }
 
     pub fn encode_scene_damaged(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        damage: Option<Bounds<DevicePixels>>,
+    ) -> Result<()> {
+        if let Err(error) = self
+            .group_targets
+            .prepare(&self.device, scene.composite_groups())
+        {
+            self.group_targets.release_unsubmitted();
+            return Err(error);
+        }
+        let encoded = self.encode_prepared_scene_damaged(
+            scene,
+            texture,
+            viewport_size,
+            command_buffer,
+            damage,
+        );
+        match encoded {
+            Ok(()) => {
+                self.group_targets.retire_encoded(command_buffer);
+                Ok(())
+            }
+            Err(error) => {
+                self.group_targets.release_unsubmitted();
+                Err(error)
+            }
+        }
+    }
+
+    fn encode_prepared_scene_damaged(
         &mut self,
         scene: &Scene,
         texture: &ProtocolObject<dyn MTLTexture>,
@@ -2398,6 +2436,30 @@ fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+impl MetalHeadlessRenderer {
+    pub fn group_target_frame(&self) -> Vec<(u64, u32, u32)> {
+        self.renderer
+            .group_targets
+            .last_frame()
+            .iter()
+            .map(|target| (target.id, target.width, target.height))
+            .collect()
+    }
+
+    pub fn group_target_scratch_bytes(&self) -> u64 {
+        self.renderer.group_targets.last_frame_bytes()
+    }
+
+    pub fn hold_group_target_retirement(&mut self) {
+        self.renderer.group_targets.hold_retirement();
+    }
+
+    pub fn retire_group_targets(&mut self) {
+        self.renderer.group_targets.reclaim(true);
+    }
+}
+
 #[cfg(any(test, feature = "headless-renderer"))]
 impl MetalHeadlessRenderer {
     pub fn new() -> Result<Self> {
@@ -3419,5 +3481,248 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
             scene.shadows.len(),
             scene.underlines.len(),
         );
+    }
+
+    fn group_device_size(width: i32, height: i32) -> Size<DevicePixels> {
+        size(DevicePixels(width), DevicePixels(height))
+    }
+
+    fn group_quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> gpui::Quad {
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        gpui::Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            border_color: color,
+            ..Default::default()
+        }
+    }
+
+    fn group_viewport(scene: &mut Scene, recording: bool) {
+        scene.set_composite_recording(recording);
+        scene.set_composite_path(gpui::CompositePath::Optimized);
+        scene.set_viewport(Bounds {
+            origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(ScaledPixels(64.), ScaledPixels(48.)),
+        });
+    }
+
+    fn overlapping_group_scene(recording: bool) -> Scene {
+        let mut scene = Scene::default();
+        group_viewport(&mut scene, recording);
+        scene.push_layer();
+        let clip = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(8.), ScaledPixels(8.)),
+                size: size(ScaledPixels(40.), ScaledPixels(32.)),
+            },
+        };
+        scene.set_open_layer_clip(clip);
+        scene.set_open_layer_opacity(0.8);
+        let mut first = group_quad(8., 8., 28., 20., gpui::hsla(0., 1., 0.5, 0.5));
+        first.content_mask = clip;
+        let mut second = group_quad(20., 14., 28., 20., gpui::hsla(0.6, 1., 0.5, 0.5));
+        second.content_mask = clip;
+        scene.insert_primitive(first);
+        scene.insert_primitive(second);
+        scene.pop_layer();
+        scene.finish();
+        scene
+    }
+
+    fn recorded_group_scene(clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32) -> Scene {
+        let mut scene = Scene::default();
+        group_viewport(&mut scene, true);
+        scene.push_layer();
+        scene.set_open_layer_clip(ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(clip_x), ScaledPixels(clip_y)),
+                size: size(ScaledPixels(clip_w), ScaledPixels(clip_h)),
+            },
+        });
+        scene.insert_primitive(group_quad(
+            clip_x,
+            clip_y,
+            clip_w.max(1.),
+            clip_h.max(1.),
+            gpui::red(),
+        ));
+        scene.pop_layer();
+        scene.finish();
+        scene
+    }
+
+    fn nested_recorded_group_scene() -> Scene {
+        let mut scene = Scene::default();
+        group_viewport(&mut scene, true);
+        scene.push_layer();
+        scene.set_open_layer_clip(ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(4.), ScaledPixels(4.)),
+                size: size(ScaledPixels(40.), ScaledPixels(30.)),
+            },
+        });
+        scene.insert_primitive(group_quad(4., 4., 40., 30., gpui::red()));
+        scene.push_layer();
+        scene.set_open_layer_clip(ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(10.), ScaledPixels(8.)),
+                size: size(ScaledPixels(20.2), ScaledPixels(10.1)),
+            },
+        });
+        scene.insert_primitive(group_quad(10., 8., 20.2, 10.1, gpui::red()));
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.finish();
+        scene
+    }
+
+    #[test]
+    fn metal_group_targets_stay_unused_when_recording_is_off() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(group_quad(0., 0., 32., 24., gpui::red()));
+        scene.finish();
+        renderer.render_scene(&scene, group_device_size(64, 48))?;
+        assert!(renderer.group_target_frame().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn metal_group_targets_follow_visible_bounds() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let scene = recorded_group_scene(8., 8., 20.2, 10.1);
+        renderer.render_scene(&scene, group_device_size(64, 48))?;
+        let groups = scene.composite_groups();
+        assert_eq!(groups.len(), 1);
+        assert!(!groups[0].hidden);
+        let frame = renderer.group_target_frame();
+        assert_eq!(frame.len(), 1);
+        assert_eq!(
+            frame[0].1,
+            groups[0].visible_bounds.size.width.0.ceil() as u32
+        );
+        assert_eq!(
+            frame[0].2,
+            groups[0].visible_bounds.size.height.0.ceil() as u32
+        );
+        assert!(frame[0].1 < 64);
+        assert!(frame[0].2 < 48);
+        assert_eq!(
+            renderer.group_target_scratch_bytes(),
+            u64::from(frame[0].1) * u64::from(frame[0].2) * 4
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn metal_group_targets_reuse_only_after_retirement() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let scene = recorded_group_scene(0., 0., 32., 24.);
+        renderer.render_scene(&scene, group_device_size(64, 48))?;
+        let first = renderer.group_target_frame();
+        assert_eq!(first.len(), 1);
+
+        renderer.hold_group_target_retirement();
+        renderer.render_scene(&scene, group_device_size(64, 48))?;
+        let held = renderer.group_target_frame();
+        assert_eq!(held.len(), 1);
+        assert_ne!(held[0].0, first[0].0);
+
+        renderer.retire_group_targets();
+        renderer.render_scene(&scene, group_device_size(64, 48))?;
+        let reused = renderer.group_target_frame();
+        assert_eq!(reused.len(), 1);
+        assert!(reused[0].0 == first[0].0 || reused[0].0 == held[0].0);
+        assert_eq!((reused[0].1, reused[0].2), (first[0].1, first[0].2));
+        Ok(())
+    }
+
+    #[test]
+    fn metal_hidden_or_smaller_group_drops_the_full_size_target() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let large = recorded_group_scene(0., 0., 48., 32.);
+        renderer.render_scene(&large, group_device_size(64, 48))?;
+        let large_frame = renderer.group_target_frame();
+        assert_eq!(large_frame.len(), 1);
+        let large_bytes = renderer.group_target_scratch_bytes();
+        renderer.retire_group_targets();
+
+        let hidden = recorded_group_scene(80., 80., 8., 8.);
+        assert!(hidden.composite_groups()[0].hidden);
+        renderer.render_scene(&hidden, group_device_size(64, 48))?;
+        assert!(renderer.group_target_frame().is_empty());
+        assert_eq!(renderer.group_target_scratch_bytes(), 0);
+        renderer.retire_group_targets();
+
+        let smaller = recorded_group_scene(0., 0., 12., 8.);
+        renderer.render_scene(&smaller, group_device_size(64, 48))?;
+        let small_frame = renderer.group_target_frame();
+        assert_eq!(small_frame.len(), 1);
+        assert!(small_frame[0].1 < large_frame[0].1);
+        assert!(small_frame[0].2 < large_frame[0].2);
+        assert!(renderer.group_target_scratch_bytes() < large_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn metal_nested_group_targets_follow_visible_bounds() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let scene = nested_recorded_group_scene();
+        renderer.render_scene(&scene, group_device_size(64, 48))?;
+        let groups = scene.composite_groups();
+        assert_eq!(groups.len(), 2);
+        let frame = renderer.group_target_frame();
+        assert_eq!(frame.len(), 2);
+        for (group, target) in groups.iter().zip(frame.iter()) {
+            assert!(!group.hidden);
+            assert_eq!(target.1, group.visible_bounds.size.width.0.ceil() as u32);
+            assert_eq!(target.2, group.visible_bounds.size.height.0.ceil() as u32);
+            assert!(target.1 < 64);
+            assert!(target.2 < 48);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metal_group_targets_reuse_after_the_previous_frame_retires() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let scene = recorded_group_scene(0., 0., 32., 24.);
+        renderer.render_scene(&scene, group_device_size(64, 48))?;
+        let first = renderer.group_target_frame();
+        assert_eq!(first.len(), 1);
+        renderer.retire_group_targets();
+        renderer.render_scene(&scene, group_device_size(64, 48))?;
+        let reused = renderer.group_target_frame();
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].0, first[0].0);
+        assert_eq!((reused[0].1, reused[0].2), (first[0].1, first[0].2));
+        Ok(())
+    }
+
+    #[test]
+    fn metal_group_recording_keeps_overlapping_premultiplied_pixels() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let plain = overlapping_group_scene(false);
+        let recorded = overlapping_group_scene(true);
+        assert!(plain.composite_groups().is_empty());
+        assert_eq!(plain.quads.len(), recorded.quads.len());
+        let plain_image = renderer.render_scene_to_image(&plain, group_device_size(64, 48))?;
+        assert!(renderer.group_target_frame().is_empty());
+        let recorded_image =
+            renderer.render_scene_to_image(&recorded, group_device_size(64, 48))?;
+        assert_eq!(plain_image.as_bytes(), recorded_image.as_bytes());
+        assert_eq!(renderer.group_target_frame().len(), 1);
+        Ok(())
     }
 }

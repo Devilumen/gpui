@@ -134,6 +134,14 @@ impl GroupTargetPool {
         Ok(())
     }
 
+    pub(super) fn release_unused(&mut self, device: &wgpu::Device) {
+        let _ = device.poll(wgpu::PollType::Poll);
+        self.retired
+            .retain(|batch| !batch.done.load(Ordering::Acquire));
+        self.free.clear();
+        self.last_frame.clear();
+    }
+
     #[cfg(test)]
     pub(super) fn hold_retirement(&mut self) {
         self.hold_retirement = true;
@@ -149,6 +157,17 @@ impl GroupTargetPool {
         self.last_frame.iter().fold(0, |bytes, target| {
             bytes.saturating_add(u64::from(target.width) * u64::from(target.height) * 4)
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_target_count(&self) -> usize {
+        self.live.len()
+            + self.free.len()
+            + self
+                .retired
+                .iter()
+                .map(|batch| batch.targets.len())
+                .sum::<usize>()
     }
 
     fn create_target(

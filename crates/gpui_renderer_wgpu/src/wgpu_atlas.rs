@@ -20,8 +20,14 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     height: DevicePixels(1024),
 };
 
+const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(512),
+    height: DevicePixels(512),
+};
+
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+const MAX_IMAGE_UPLOAD_BYTES: usize = 256 * 1024;
 /// wgpu keeps the staging memory and destination textures of queued writes until the
 /// next submit, and no frame is submitted while a window is hidden, so the atlas submits
 /// past this much.
@@ -86,6 +92,8 @@ struct WgpuAtlasTextures {
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
+    image_strip: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
+    strip_bytes: Vec<u8>,
     pending_upload_bytes: usize,
     /// Textures released while writes were queued, which may still be allocated.
     released_texture_bytes: usize,
@@ -120,6 +128,8 @@ impl WgpuAtlas {
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
+            image_strip: None,
+            strip_bytes: Vec::new(),
             pending_upload_bytes: 0,
             released_texture_bytes: 0,
             live_packed_bytes: 0,
@@ -150,7 +160,9 @@ impl WgpuAtlas {
 
     /// Call before submitting a frame, which also submits the queued tile uploads.
     pub fn before_frame(&self) {
-        self.state.borrow_mut().backend.reset_queued_bytes();
+        let textures = &mut self.state.borrow_mut().backend;
+        textures.flush_image_strip();
+        textures.reset_queued_bytes();
     }
 
     pub fn take_dropped_textures(&self) -> bool {
@@ -278,7 +290,8 @@ impl WgpuAtlas {
     /// replays a paint from before the image was dropped, so callers must skip
     /// those sprites rather than assume the texture exists.
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        state.backend.flush_image_strip();
         let texture = state.backend.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
@@ -431,6 +444,11 @@ impl AtlasBackend for WgpuAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                if self.image_strip.is_some_and(|(target, _)| target == id) {
+                    self.pending_upload_bytes -= self.strip_bytes.len();
+                    self.image_strip = None;
+                    self.strip_bytes.clear();
+                }
                 if texture.dedicated {
                     self.live_dedicated_bytes =
                         self.live_dedicated_bytes.saturating_sub(texture.byte_size);
@@ -499,6 +517,22 @@ impl WgpuAtlasTextures {
         texture.allocate(size)
     }
 
+    fn packed_page_size(&self, kind: AtlasTextureKind, is_image: bool) -> Size<DevicePixels> {
+        if is_image {
+            return DEFAULT_ATLAS_SIZE;
+        }
+        let has_live_non_image_page = self.storage[kind]
+            .textures
+            .iter()
+            .flatten()
+            .any(|texture| !texture.dedicated && !texture.is_image);
+        if has_live_non_image_page {
+            DEFAULT_ATLAS_SIZE
+        } else {
+            INITIAL_NON_IMAGE_ATLAS_SIZE
+        }
+    }
+
     fn push_texture(
         &mut self,
         min_size: Size<DevicePixels>,
@@ -515,7 +549,7 @@ impl WgpuAtlasTextures {
         let size = if dedicated {
             min_size.min(&max_atlas_size)
         } else {
-            DEFAULT_ATLAS_SIZE.min(&max_atlas_size)
+            self.packed_page_size(kind, is_image).min(&max_atlas_size)
         };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
@@ -561,7 +595,13 @@ impl WgpuAtlasTextures {
             dedicated,
             is_image,
             byte_size,
-            allocator: AtlasAllocator::new(device_size_to_etagere(size)),
+            allocator: AtlasAllocator::with_options(
+                device_size_to_etagere(size),
+                &etagere::AllocatorOptions {
+                    vertical_shelves: is_image && !dedicated,
+                    ..etagere::DEFAULT_OPTIONS
+                },
+            ),
             format,
             texture,
             view,
@@ -601,10 +641,47 @@ impl WgpuAtlasTextures {
         }
     }
 
-    /// Writes straight to the queue, which copies `bytes` into staging memory once and
-    /// records every write into the command buffer of the next submit. Later writes to a
-    /// reused region land after earlier ones.
     fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
+        let Some(texture) = self.storage.get(id) else {
+            return;
+        };
+        let can_batch = texture.is_image
+            && !texture.dedicated
+            && bytes.len() <= MAX_IMAGE_UPLOAD_BYTES / 2
+            && bytes.len()
+                == bounds.size.width.0 as usize
+                    * bounds.size.height.0 as usize
+                    * texture.bytes_per_pixel() as usize;
+        if can_batch {
+            if let Some((target, strip)) = &mut self.image_strip
+                && *target == id
+                && strip.left() == bounds.left()
+                && strip.size.width == bounds.size.width
+                && strip.bottom() == bounds.top()
+                && self.strip_bytes.len() + bytes.len() <= MAX_IMAGE_UPLOAD_BYTES
+            {
+                strip.size.height += bounds.size.height;
+            } else {
+                self.flush_image_strip();
+                self.image_strip = Some((id, bounds));
+            }
+            self.strip_bytes.extend_from_slice(bytes);
+        } else {
+            self.flush_image_strip();
+            self.write_texture(id, bounds, bytes);
+        }
+        self.pending_upload_bytes = self.pending_upload_bytes.saturating_add(bytes.len());
+        self.submit_past_limit();
+    }
+
+    fn flush_image_strip(&mut self) {
+        if let Some((id, bounds)) = self.image_strip.take() {
+            self.write_texture(id, bounds, &self.strip_bytes);
+            self.strip_bytes.clear();
+        }
+    }
+
+    fn write_texture(&self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
         let Some(texture) = self.storage.get(id) else {
             return;
         };
@@ -632,9 +709,6 @@ impl WgpuAtlasTextures {
                 depth_or_array_layers: 1,
             },
         );
-
-        self.pending_upload_bytes = self.pending_upload_bytes.saturating_add(data.len());
-        self.submit_past_limit();
     }
 
     fn submit_past_limit(&mut self) {
@@ -642,12 +716,15 @@ impl WgpuAtlasTextures {
             .pending_upload_bytes
             .saturating_add(self.released_texture_bytes);
         if held >= MAX_STAGED_UPLOAD_BYTES {
+            self.flush_image_strip();
             self.queue.submit([]);
             self.reset_queued_bytes();
         }
     }
 
     fn reset_queued_bytes(&mut self) {
+        self.image_strip = None;
+        self.strip_bytes.clear();
         self.pending_upload_bytes = 0;
         self.released_texture_bytes = 0;
     }
@@ -808,7 +885,7 @@ mod tests {
                     label: Some("wgpu_atlas_test_device"),
                     required_features: wgpu::Features::empty(),
                     required_limits,
-                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    memory_hints: WgpuContext::device_memory_hints(),
                     trace: wgpu::Trace::Off,
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
                     default_queue: wgpu::QueueDescriptor::default(),
@@ -854,6 +931,56 @@ mod tests {
         assert!(insert()?.is_some());
         atlas.handle_device_lost(&small);
         assert!(insert().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_images_share_one_upload_until_their_page_is_released() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let key = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let insert = |id| {
+            atlas
+                .get_or_insert_with(key(id), &mut || {
+                    Ok(Some((size, Cow::Owned(vec![id as u8; 64 * 64 * 4]))))
+                })?
+                .context("missing image")
+        };
+
+        let first = insert(1)?;
+        let second = insert(2)?;
+        {
+            let textures = &atlas.state.borrow().backend;
+            let (target, strip) = textures.image_strip.context("missing pending upload")?;
+            assert_eq!(target, first.texture_id);
+            assert_eq!(target, second.texture_id);
+            assert_eq!(strip.origin, first.bounds.origin);
+            assert_eq!(strip.size.width, size.width);
+            assert_eq!(strip.size.height, DevicePixels(128));
+            assert_eq!(strip.bottom(), second.bounds.bottom());
+            assert_eq!(textures.strip_bytes.len(), 2 * 64 * 64 * 4);
+            let (top, bottom) = textures.strip_bytes.split_at(64 * 64 * 4);
+            assert!(top.iter().all(|&byte| byte == 1));
+            assert!(bottom.iter().all(|&byte| byte == 2));
+        }
+
+        atlas.remove(&key(1));
+        atlas.remove(&key(2));
+        assert_eq!(atlas.memory_stats().pending_upload_bytes, 0);
+        let replacement = insert(3)?;
+        assert_eq!(replacement.texture_id, first.texture_id);
+        assert_eq!(atlas.state.borrow().backend.strip_bytes.len(), 64 * 64 * 4);
+        atlas.before_frame();
+        assert!(atlas.state.borrow().backend.image_strip.is_none());
         Ok(())
     }
 
@@ -1304,6 +1431,151 @@ mod tests {
             atlas.remove(&key);
             assert!(atlas.state.borrow().backend.released_texture_bytes < MAX_STAGED_UPLOAD_BYTES);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn non_image_pages_start_at_512_grow_to_1024_and_reset_after_eviction() -> anyhow::Result<()> {
+        use gpui::{FontId, GlyphId, Pixels, RenderGlyphParams, RenderSvgParams, SharedString};
+
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let subpixel_key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: Pixels::from(14.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let emoji_key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(2),
+            font_size: Pixels::from(18.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let svg_key = |index: usize| {
+            AtlasKey::Svg(RenderSvgParams {
+                path: SharedString::from(format!("svg-{index}")),
+                size: Size {
+                    width: DevicePixels(256),
+                    height: DevicePixels(256),
+                },
+            })
+        };
+
+        let subpixel_tile = atlas
+            .get_or_insert_with(subpixel_key, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(12),
+                        height: DevicePixels(18),
+                    },
+                    Cow::Owned(vec![1u8; 12 * 18 * 4]),
+                )))
+            })?
+            .context("subpixel tile")?;
+        let emoji_tile = atlas
+            .get_or_insert_with(emoji_key, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(24),
+                        height: DevicePixels(24),
+                    },
+                    Cow::Owned(vec![2u8; 24 * 24 * 4]),
+                )))
+            })?
+            .context("emoji tile")?;
+        let first_svg_tile = atlas
+            .get_or_insert_with(svg_key(0), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(256),
+                        height: DevicePixels(256),
+                    },
+                    Cow::Owned(vec![3u8; 256 * 256]),
+                )))
+            })?
+            .context("first svg tile")?;
+
+        assert_eq!(atlas.texture_bytes(subpixel_tile.texture_id), 512 * 512 * 4);
+        assert_eq!(atlas.texture_bytes(emoji_tile.texture_id), 512 * 512 * 4);
+        assert_eq!(atlas.texture_bytes(first_svg_tile.texture_id), 512 * 512);
+        assert_eq!(
+            atlas.memory_stats().packed_bytes,
+            512 * 512 * 4 + 512 * 512 * 4 + 512 * 512
+        );
+
+        let image_key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let image_tile = atlas
+            .get_or_insert_with(image_key, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(64),
+                        height: DevicePixels(64),
+                    },
+                    Cow::Owned(vec![4u8; 64 * 64 * 4]),
+                )))
+            })?
+            .context("image tile")?;
+        assert_ne!(image_tile.texture_id, emoji_tile.texture_id);
+        assert_eq!(atlas.texture_bytes(image_tile.texture_id), 1024 * 1024 * 4);
+
+        for index in 1..4 {
+            let tile = atlas
+                .get_or_insert_with(svg_key(index), &mut || {
+                    Ok(Some((
+                        Size {
+                            width: DevicePixels(256),
+                            height: DevicePixels(256),
+                        },
+                        Cow::Owned(vec![3u8; 256 * 256]),
+                    )))
+                })?
+                .context("packed 512 page svg tile")?;
+            assert_eq!(tile.texture_id, first_svg_tile.texture_id);
+        }
+
+        let grown_svg_tile = atlas
+            .get_or_insert_with(svg_key(4), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(256),
+                        height: DevicePixels(256),
+                    },
+                    Cow::Owned(vec![3u8; 256 * 256]),
+                )))
+            })?
+            .context("second monochrome page svg tile")?;
+        assert_ne!(grown_svg_tile.texture_id, first_svg_tile.texture_id);
+        assert_eq!(atlas.texture_bytes(grown_svg_tile.texture_id), 1024 * 1024);
+
+        atlas.remove_where(&mut |key| matches!(key, AtlasKey::Svg(_)));
+        assert_eq!(atlas.texture_bytes(first_svg_tile.texture_id), 0);
+        assert_eq!(atlas.texture_bytes(grown_svg_tile.texture_id), 0);
+
+        let reset_svg_tile = atlas
+            .get_or_insert_with(svg_key(99), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(24),
+                        height: DevicePixels(24),
+                    },
+                    Cow::Owned(vec![5u8; 24 * 24]),
+                )))
+            })?
+            .context("reset svg tile")?;
+        assert_eq!(atlas.texture_bytes(reset_svg_tile.texture_id), 512 * 512);
         Ok(())
     }
 }

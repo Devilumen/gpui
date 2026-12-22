@@ -2,8 +2,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PathCurve, PathPaint, PathTile,
+    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -16,7 +17,11 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+const INITIAL_INSTANCE_DATA_CAPACITY: u64 = 64 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
+const INSTANCE_DATA_SHRINK_DIVISOR: u64 = 4;
+const INSTANCE_DATA_SHRINK_FRAMES: u32 = 64;
+const MAX_IDLE_PATH_SCRATCH_BYTES: usize = 64 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
@@ -213,6 +218,108 @@ struct CachedTextureBindGroup {
     bind_group: wgpu::BindGroup,
 }
 
+#[derive(Default)]
+struct PathScratch {
+    paints: Vec<PathPaint>,
+    curves: Vec<PathCurve>,
+    tiles: Vec<PathTile>,
+    low_usage_frames: u32,
+    peak_low_paints: usize,
+    peak_low_curves: usize,
+    peak_low_tiles: usize,
+}
+
+impl PathScratch {
+    fn prepare(&mut self, paths: &[PaintedPath]) {
+        self.paints.clear();
+        self.curves.clear();
+        self.tiles.clear();
+        if !paths.is_empty() {
+            self.paints.reserve(paths.len());
+            for path in paths {
+                path.append_to(&mut self.paints, &mut self.curves, &mut self.tiles);
+            }
+        }
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.paints
+            .capacity()
+            .saturating_mul(std::mem::size_of::<PathPaint>())
+            .saturating_add(
+                self.curves
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PathCurve>()),
+            )
+            .saturating_add(
+                self.tiles
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PathTile>()),
+            )
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.paints
+            .len()
+            .saturating_mul(std::mem::size_of::<PathPaint>())
+            .saturating_add(
+                self.curves
+                    .len()
+                    .saturating_mul(std::mem::size_of::<PathCurve>()),
+            )
+            .saturating_add(
+                self.tiles
+                    .len()
+                    .saturating_mul(std::mem::size_of::<PathTile>()),
+            )
+    }
+
+    fn finish_frame(&mut self) {
+        let allocated = self.allocated_bytes();
+        let used = self.used_bytes();
+        self.paints.clear();
+        self.curves.clear();
+        self.tiles.clear();
+        if allocated > MAX_IDLE_PATH_SCRATCH_BYTES
+            && used <= allocated / (INSTANCE_DATA_SHRINK_DIVISOR as usize)
+        {
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= INSTANCE_DATA_SHRINK_FRAMES {
+                self.paints
+                    .shrink_to(self.peak_low_paints.saturating_mul(2));
+                self.curves
+                    .shrink_to(self.peak_low_curves.saturating_mul(2));
+                self.tiles.shrink_to(self.peak_low_tiles.saturating_mul(2));
+                self.low_usage_frames = 0;
+                self.peak_low_paints = 0;
+                self.peak_low_curves = 0;
+                self.peak_low_tiles = 0;
+            }
+        } else {
+            self.low_usage_frames = 0;
+            self.peak_low_paints = 0;
+            self.peak_low_curves = 0;
+            self.peak_low_tiles = 0;
+        }
+    }
+
+    fn record_frame_usage(&mut self) {
+        let allocated = self.allocated_bytes();
+        let used = self.used_bytes();
+        if allocated > MAX_IDLE_PATH_SCRATCH_BYTES
+            && used <= allocated / (INSTANCE_DATA_SHRINK_DIVISOR as usize)
+        {
+            self.peak_low_paints = self.peak_low_paints.max(self.paints.len());
+            self.peak_low_curves = self.peak_low_curves.max(self.curves.len());
+            self.peak_low_tiles = self.peak_low_tiles.max(self.tiles.len());
+        }
+    }
+
+    fn release(&mut self) {
+        *self = Self::default();
+    }
+}
+
 mod custom;
 mod group_targets;
 use group_targets::GroupTargetPool;
@@ -222,8 +329,13 @@ struct WgpuRendererCore {
     atlas: Rc<WgpuAtlas>,
     gamma_offset: u64,
     instance_data_capacity: u64,
+    min_instance_data_capacity: u64,
     max_instance_data_size: u64,
     instance_data_alignment: u64,
+    low_instance_usage_frames: u32,
+    peak_low_instance_bytes: u64,
+    #[cfg(test)]
+    instance_data_reallocations: u64,
     uses_texture_instance_data: bool,
     rendering_params: RenderingParameters,
     is_bgr: bool,
@@ -234,6 +346,7 @@ struct WgpuRendererCore {
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
     group_targets: GroupTargetPool,
+    path_scratch: PathScratch,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -740,17 +853,27 @@ impl WgpuRendererCore {
         }
     }
 
-    fn create_instance_texture(
-        device: &wgpu::Device,
+    fn instance_texture_dimensions(
         requested_capacity: u64,
         max_texture_dimension: u32,
-    ) -> (InstanceData, u64) {
+    ) -> (u32, u32, u64) {
         let texel_count = requested_capacity.div_ceil(INSTANCE_TEXTURE_TEXEL_SIZE);
         let width = texel_count.min(u64::from(max_texture_dimension)).max(1) as u32;
         let height = texel_count
             .div_ceil(u64::from(width))
             .min(u64::from(max_texture_dimension))
             .max(1) as u32;
+        let capacity = u64::from(width) * u64::from(height) * INSTANCE_TEXTURE_TEXEL_SIZE;
+        (width, height, capacity)
+    }
+
+    fn create_instance_texture(
+        device: &wgpu::Device,
+        requested_capacity: u64,
+        max_texture_dimension: u32,
+    ) -> (InstanceData, u64) {
+        let (width, height, capacity) =
+            Self::instance_texture_dimensions(requested_capacity, max_texture_dimension);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("instance_texture"),
             size: wgpu::Extent3d {
@@ -767,7 +890,6 @@ impl WgpuRendererCore {
             texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let capacity = u64::from(width) * u64::from(height) * INSTANCE_TEXTURE_TEXEL_SIZE;
         (
             InstanceData::Texture {
                 texture,
@@ -1351,7 +1473,7 @@ impl WgpuRendererCore {
             let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
                 * INSTANCE_TEXTURE_TEXEL_SIZE)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_instance_data_size);
+            let initial_capacity = INITIAL_INSTANCE_DATA_CAPACITY.min(max_instance_data_size);
             let (instance_data, capacity) =
                 Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
             (
@@ -1366,7 +1488,7 @@ impl WgpuRendererCore {
                 .max_buffer_size
                 .min(device.limits().max_storage_buffer_binding_size)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
+            let initial_capacity = INITIAL_INSTANCE_DATA_CAPACITY.min(max_buffer_size);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instance_buffer"),
                 size: initial_capacity,
@@ -1420,8 +1542,13 @@ impl WgpuRendererCore {
             atlas,
             gamma_offset,
             instance_data_capacity,
+            min_instance_data_capacity: instance_data_capacity,
             max_instance_data_size,
             instance_data_alignment,
+            low_instance_usage_frames: 0,
+            peak_low_instance_bytes: 0,
+            #[cfg(test)]
+            instance_data_reallocations: 0,
             uses_texture_instance_data,
             rendering_params,
             is_bgr: false,
@@ -1432,6 +1559,7 @@ impl WgpuRendererCore {
             target_format,
             max_texture_size,
             group_targets: GroupTargetPool::new(),
+            path_scratch: PathScratch::default(),
         }
     }
 
@@ -1893,6 +2021,7 @@ impl WgpuRendererCore {
         {
             return;
         }
+        self.depth_texture = None;
         let usage = if self.transient_attachments {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
@@ -1925,6 +2054,22 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
+        let mut path_scratch = std::mem::take(&mut self.path_scratch);
+        path_scratch.prepare(&scene.paths);
+        path_scratch.record_frame_usage();
+        let result = self.write_instances_with_paths(scene, &path_scratch, instance_offset);
+        path_scratch.finish_frame();
+        self.path_scratch = path_scratch;
+        result
+    }
+
+    fn write_instances_with_paths(
+        &mut self,
+        scene: &Scene,
+        path_scratch: &PathScratch,
+        instance_offset: &mut u64,
+    ) -> Result<InstanceBindings> {
+        self.prepare_instance_data_for_frame(scene, path_scratch)?;
         Ok(InstanceBindings {
             quads: self.write_instance_binding(
                 "quads_bind_group",
@@ -1936,7 +2081,7 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.shadows,
             )?,
-            path_tiles: self.write_path_tiles(scene, instance_offset)?,
+            path_tiles: self.write_path_tiles(path_scratch, instance_offset)?,
             underlines: self.write_instance_binding(
                 "underlines_bind_group",
                 instance_offset,
@@ -2120,20 +2265,79 @@ impl WgpuRendererCore {
         }
     }
 
-    /// The most space `instances` can take up, including alignment padding.
-    fn instance_allocation_bound<T>(&self, instances: &[T]) -> u64 {
+    fn advance_instance_offset<T>(&self, offset: u64, instances: &[T]) -> Option<u64> {
         let stride = (std::mem::size_of::<T>() as u64).max(1);
-        let (alignment, allocation_size) =
-            self.instance_allocation_layout(stride, std::mem::size_of_val(instances) as u64);
-        alignment + allocation_size
+        let byte_len = std::mem::size_of_val(instances) as u64;
+        let (alignment, allocation_size) = self.instance_allocation_layout(stride, byte_len);
+        offset
+            .checked_next_multiple_of(alignment)?
+            .checked_add(allocation_size)
     }
 
-    /// Grows the instance data up front if `size` more bytes won't fit, so the
-    /// allocations that follow land in the same buffer or texture.
-    fn reserve_instance_data(&mut self, instance_offset: &mut u64, size: u64) -> Result<()> {
-        if *instance_offset + size > self.instance_data_capacity {
-            self.grow_instance_data(size)?;
-            *instance_offset = 0;
+    fn frame_instance_data_bytes(&self, scene: &Scene, path_scratch: &PathScratch) -> Option<u64> {
+        let offset = self.advance_instance_offset(0, &scene.quads)?;
+        let offset = self.advance_instance_offset(offset, &scene.shadows)?;
+        let offset = self.advance_instance_offset(offset, &path_scratch.paints)?;
+        let offset = self.advance_instance_offset(offset, &path_scratch.curves)?;
+        let offset = self.advance_instance_offset(offset, &path_scratch.tiles)?;
+        let offset = self.advance_instance_offset(offset, &scene.underlines)?;
+        let offset = self.advance_instance_offset(offset, &scene.monochrome_sprites)?;
+        let offset = self.advance_instance_offset(offset, &scene.subpixel_sprites)?;
+        self.advance_instance_offset(offset, &scene.polychrome_sprites)
+    }
+
+    fn prepare_instance_data_for_frame(
+        &mut self,
+        scene: &Scene,
+        path_scratch: &PathScratch,
+    ) -> Result<()> {
+        let Some(required_bytes) = self.frame_instance_data_bytes(scene, path_scratch) else {
+            self.low_instance_usage_frames = 0;
+            self.peak_low_instance_bytes = 0;
+            return Ok(());
+        };
+
+        if required_bytes > self.instance_data_capacity {
+            self.low_instance_usage_frames = 0;
+            self.peak_low_instance_bytes = 0;
+            if self.instance_data_capacity < self.max_instance_data_size {
+                let target = required_bytes.min(self.max_instance_data_size);
+                self.grow_instance_data(target)?;
+            }
+            return Ok(());
+        }
+
+        if self.instance_data_capacity > self.min_instance_data_capacity
+            && required_bytes <= self.instance_data_capacity / INSTANCE_DATA_SHRINK_DIVISOR
+        {
+            self.peak_low_instance_bytes = self.peak_low_instance_bytes.max(required_bytes);
+            self.low_instance_usage_frames += 1;
+            if self.low_instance_usage_frames >= INSTANCE_DATA_SHRINK_FRAMES {
+                let target = self
+                    .peak_low_instance_bytes
+                    .saturating_mul(2)
+                    .checked_next_power_of_two()
+                    .unwrap_or(self.max_instance_data_size)
+                    .clamp(self.min_instance_data_capacity, self.max_instance_data_size);
+                self.low_instance_usage_frames = 0;
+                self.peak_low_instance_bytes = 0;
+                let resulting_capacity = if self.uses_texture_instance_data {
+                    let max_dim = self.resources.device.limits().max_texture_dimension_2d;
+                    Self::instance_texture_dimensions(target, max_dim).2
+                } else {
+                    target
+                };
+                if resulting_capacity < self.instance_data_capacity {
+                    log::debug!(
+                        "instance data shrunk from {} to {resulting_capacity}",
+                        self.instance_data_capacity
+                    );
+                    self.reallocate_instance_data(target);
+                }
+            }
+        } else {
+            self.low_instance_usage_frames = 0;
+            self.peak_low_instance_bytes = 0;
         }
         Ok(())
     }
@@ -2216,26 +2420,29 @@ impl WgpuRendererCore {
 
     fn write_path_tiles(
         &mut self,
-        scene: &Scene,
+        path_scratch: &PathScratch,
         instance_offset: &mut u64,
     ) -> Result<PathTileBinding> {
-        let mut paint_data = Vec::with_capacity(scene.paths.len());
-        let mut curve_data = Vec::new();
-        let mut tile_data = Vec::new();
-        for path in &scene.paths {
-            path.append_to(&mut paint_data, &mut curve_data, &mut tile_data);
-        }
-
         // All three arrays are bound together, so they must not be split by a
         // grow partway through.
-        let reserved = self.instance_allocation_bound(&paint_data)
-            + self.instance_allocation_bound(&curve_data)
-            + self.instance_allocation_bound(&tile_data);
-        self.reserve_instance_data(instance_offset, reserved)?;
+        let end_offset = self
+            .advance_instance_offset(*instance_offset, &path_scratch.paints)
+            .and_then(|offset| self.advance_instance_offset(offset, &path_scratch.curves))
+            .and_then(|offset| self.advance_instance_offset(offset, &path_scratch.tiles))
+            .context("path tile instance data size overflowed")?;
+        if end_offset > self.instance_data_capacity {
+            let from_zero = self
+                .advance_instance_offset(0, &path_scratch.paints)
+                .and_then(|offset| self.advance_instance_offset(offset, &path_scratch.curves))
+                .and_then(|offset| self.advance_instance_offset(offset, &path_scratch.tiles))
+                .context("path tile instance data size overflowed")?;
+            self.grow_instance_data(from_zero)?;
+            *instance_offset = 0;
+        }
 
-        let paints = self.write_instance_data(instance_offset, &paint_data)?;
-        let curves = self.write_instance_data(instance_offset, &curve_data)?;
-        let tiles = self.write_instance_data(instance_offset, &tile_data)?;
+        let paints = self.write_instance_data(instance_offset, &path_scratch.paints)?;
+        let curves = self.write_instance_data(instance_offset, &path_scratch.curves)?;
+        let tiles = self.write_instance_data(instance_offset, &path_scratch.tiles)?;
 
         let resources = self.resources();
         let bind_group = if self.uses_texture_instance_data {
@@ -2366,27 +2573,11 @@ impl WgpuRendererCore {
         }
     }
 
-    fn grow_instance_data(&mut self, required: u64) -> Result<()> {
-        let capacity = (self.instance_data_capacity * 2)
-            .max(required.next_power_of_two())
-            .min(self.max_instance_data_size);
-        anyhow::ensure!(
-            capacity >= required,
-            "instance data needs {required} bytes, above the maximum of {}",
-            self.max_instance_data_size
-        );
-        anyhow::ensure!(
-            capacity > self.instance_data_capacity,
-            "frame instance data exceeds the {}-byte maximum",
-            self.max_instance_data_size
-        );
-        log::debug!(
-            "instance data grown from {} to {capacity}",
-            self.instance_data_capacity
-        );
-        // Bind groups created earlier in the frame keep the previous buffer or
-        // texture alive, so allocations written before the grow remain valid;
-        // only subsequent writes land in the new allocation.
+    fn reallocate_instance_data(&mut self, capacity: u64) {
+        #[cfg(test)]
+        {
+            self.instance_data_reallocations = self.instance_data_reallocations.saturating_add(1);
+        }
         let uses_texture_instance_data = self.uses_texture_instance_data;
         let resources = self.resources_mut();
         if uses_texture_instance_data {
@@ -2405,7 +2596,42 @@ impl WgpuRendererCore {
                 }));
             self.instance_data_capacity = capacity;
         }
+    }
+
+    fn grow_instance_data(&mut self, required: u64) -> Result<()> {
+        let next_pow2 = required
+            .checked_next_power_of_two()
+            .unwrap_or(self.max_instance_data_size);
+        let capacity = self
+            .instance_data_capacity
+            .saturating_mul(2)
+            .max(next_pow2)
+            .min(self.max_instance_data_size);
+        anyhow::ensure!(
+            capacity >= required,
+            "instance data needs {required} bytes, above the maximum of {}",
+            self.max_instance_data_size
+        );
+        anyhow::ensure!(
+            capacity > self.instance_data_capacity,
+            "frame instance data exceeds the {}-byte maximum",
+            self.max_instance_data_size
+        );
+        log::debug!(
+            "instance data grown from {} to {capacity}",
+            self.instance_data_capacity
+        );
+        // Bind groups created earlier in the frame keep the previous buffer or
+        // texture alive, so allocations written before the grow remain valid;
+        // only subsequent writes land in the new allocation.
+        self.reallocate_instance_data(capacity);
         Ok(())
+    }
+
+    fn release_surface_attachments(&mut self) {
+        self.depth_texture = None;
+        self.group_targets.release_unused(&self.resources.device);
+        self.path_scratch.release();
     }
 }
 
@@ -2419,8 +2645,9 @@ impl WgpuRenderer {
     /// surface later without losing cached atlas textures.
     pub fn unconfigure_surface(&mut self) {
         self.state = match std::mem::replace(&mut self.state, RendererState::Released) {
-            RendererState::Ready { core, surface } => {
+            RendererState::Ready { mut core, surface } => {
                 drop(surface);
+                core.release_surface_attachments();
                 RendererState::Unconfigured { core }
             }
             state @ (RendererState::Unconfigured { .. } | RendererState::Released) => state,
@@ -2873,6 +3100,7 @@ impl WgpuHeadlessRenderer {
         {
             return Ok(());
         }
+        self.render_target = None;
 
         let texture = self
             .core
@@ -3309,7 +3537,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn atlas_tiles_render_unchanged_through_eviction_and_reset() -> anyhow::Result<()> {
         use gpui::{AtlasKey, AtlasTile, ImageId, PlatformAtlas as _, RenderImageParams};
@@ -3323,6 +3551,9 @@ mod tests {
 
         // Every pixel depends on the image and its position, and edges are not flat.
         fn pixels(image: usize, size: Size<DevicePixels>) -> Vec<u8> {
+            if size == device_size(1, 1) {
+                return vec![255, 255, 255, image as u8];
+            }
             let mut bytes = Vec::new();
             for y in 0..size.height.0 as usize {
                 for x in 0..size.width.0 as usize {
@@ -3352,7 +3583,15 @@ mod tests {
             tiles: &[(usize, AtlasTile)],
         ) -> anyhow::Result<()> {
             for &(image, tile) in tiles {
-                let size = tile.bounds.size;
+                let (size, expected) = if tile.bounds.size == device_size(1, 1) {
+                    let alpha = image as u8;
+                    (
+                        device_size(32, 32),
+                        [alpha, alpha, alpha, 255].repeat(32 * 32),
+                    )
+                } else {
+                    (tile.bounds.size, pixels(image, tile.bounds.size))
+                };
                 let bounds = Bounds {
                     origin: Point::default(),
                     size: Size {
@@ -3374,7 +3613,7 @@ mod tests {
                 scene.finish();
                 let rendered = renderer.render_scene_to_image(&scene, size)?;
                 anyhow::ensure!(
-                    rendered.as_bytes() == pixels(image, size),
+                    rendered.as_bytes() == expected,
                     "image {image} rendered different pixels"
                 );
             }
@@ -3399,6 +3638,9 @@ mod tests {
         tiles.retain(|(image, _)| image % 3 != 0);
         for image in 40..100 {
             tiles.push((image, insert(&renderer, image, sizes[image % sizes.len()])?));
+        }
+        for image in [128, 224] {
+            tiles.push((image, insert(&renderer, image, device_size(1, 1))?));
         }
         check(&mut renderer, &tiles)?;
 
@@ -4191,6 +4433,222 @@ mod tests {
         let partial = renderer.read_image().unwrap();
         let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
         assert_eq!(partial, full);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_instance_data_starts_at_64_kib_and_grows_in_one_step() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        assert_eq!(renderer.instance_data_capacity(), 64 * 1024);
+        assert_eq!(renderer.instance_data_reallocation_count(), 0);
+
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: Point::default(),
+                size: Size {
+                    width: 64.0.into(),
+                    height: 64.0.into(),
+                },
+            },
+        };
+        let mut small_scene = Scene::default();
+        for i in 0..32u32 {
+            let mut quad = composite_quad(0.0, 0.0, 16.0, 16.0);
+            quad.order = i;
+            small_scene.insert_primitive(quad);
+        }
+        small_scene.finish();
+        renderer.render_scene(&small_scene, device_size(64, 64))?;
+        assert_eq!(renderer.instance_data_capacity(), 64 * 1024);
+        assert_eq!(renderer.instance_data_reallocation_count(), 0);
+
+        let mut large_scene = Scene::default();
+        for i in 0..1_100u32 {
+            let mut quad = composite_quad((i % 48) as f32, ((i / 48) % 48) as f32, 8.0, 8.0);
+            quad.order = i;
+            large_scene.insert_primitive(quad);
+        }
+        for i in 0..700u32 {
+            large_scene.insert_primitive(Shadow {
+                order: 2_000 + i,
+                blur_radius: 4.0.into(),
+                bounds: Bounds {
+                    origin: Point::new(2.0.into(), 2.0.into()),
+                    size: Size::new(16.0.into(), 16.0.into()),
+                },
+                shape_bounds: Bounds {
+                    origin: Point::new(4.0.into(), 4.0.into()),
+                    size: Size::new(12.0.into(), 12.0.into()),
+                },
+                content_mask: mask,
+                color: gpui::hsla(0.0, 0.0, 0.0, 0.25),
+                corner_radii: Corners::default(),
+                shape_corner_radii: Corners::default(),
+                inset: Default::default(),
+                pad: 0,
+            });
+        }
+        for i in 0..400u32 {
+            large_scene.insert_primitive(Underline {
+                order: 3_000 + i,
+                wave_thickness: 2.0.into(),
+                bounds: Bounds {
+                    origin: Point::new(0.0.into(), ScaledPixels((i % 40) as f32)),
+                    size: Size::new(24.0.into(), 2.0.into()),
+                },
+                content_mask: mask,
+                color: gpui::blue(),
+                thickness: 2.0.into(),
+                wavy: Default::default(),
+            });
+        }
+        let mut front = composite_quad(0.0, 0.0, 4.0, 4.0);
+        front.order = 10_000;
+        front.background = gpui::rgb(0x00ff00).into();
+        front.border_color = gpui::rgb(0x00ff00).into();
+        large_scene.insert_primitive(front);
+        large_scene.finish();
+
+        let rendered = renderer.render_scene_to_image(&large_scene, device_size(64, 64))?;
+        assert_eq!(renderer.instance_data_capacity(), 512 * 1024);
+        assert_eq!(renderer.instance_data_reallocation_count(), 1);
+        assert_eq!(rendered.pixels()[0], [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_instance_data_and_path_scratch_shrink_after_sustained_low_usage() -> anyhow::Result<()>
+    {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = device_size(64, 64);
+        let path_mask = ContentMask {
+            bounds: gpui::Bounds {
+                origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                size: gpui::size(gpui::px(64.), gpui::px(64.)),
+            },
+        };
+
+        let mut spike_scene = Scene::default();
+        for i in 0..4_000u32 {
+            let mut quad = composite_quad((i % 32) as f32, ((i / 32) % 32) as f32, 16.0, 16.0);
+            quad.order = i;
+            spike_scene.insert_primitive(quad);
+        }
+        for i in 0..450u32 {
+            let ox = (i % 32) as f32;
+            let mut builder = gpui::PathBuilder::fill();
+            builder.move_to(gpui::point(gpui::px(ox), gpui::px(0.)));
+            builder.line_to(gpui::point(gpui::px(ox + 24.), gpui::px(0.)));
+            builder.line_to(gpui::point(gpui::px(ox + 12.), gpui::px(24.)));
+            builder.close();
+            let path = builder.build()?;
+            spike_scene.insert_primitive(PaintedPath::new(
+                path,
+                1.0,
+                path_mask,
+                gpui::blue().into(),
+            ));
+        }
+        spike_scene.finish();
+
+        renderer.render_scene(&spike_scene, viewport)?;
+        assert_eq!(renderer.instance_data_capacity(), 1024 * 1024);
+        assert!(renderer.path_scratch_capacity_bytes() > MAX_IDLE_PATH_SCRATCH_BYTES);
+
+        let mut small_scene = Scene::default();
+        small_scene.insert_primitive(composite_quad(0.0, 0.0, 64.0, 64.0));
+        small_scene.finish();
+
+        for _ in 0..30 {
+            renderer.render_scene(&small_scene, viewport)?;
+        }
+
+        let mut medium_scene = Scene::default();
+        for i in 0..1_800u32 {
+            let mut quad = composite_quad(0.0, 0.0, 16.0, 16.0);
+            quad.order = i;
+            medium_scene.insert_primitive(quad);
+        }
+        medium_scene.finish();
+        renderer.render_scene(&medium_scene, viewport)?;
+        assert_eq!(renderer.instance_data_capacity(), 1024 * 1024);
+
+        for _ in 0..(INSTANCE_DATA_SHRINK_FRAMES - 1) {
+            renderer.render_scene(&small_scene, viewport)?;
+        }
+        assert_eq!(renderer.instance_data_capacity(), 1024 * 1024);
+
+        let image = renderer.render_scene_to_image(&small_scene, viewport)?;
+        assert_eq!(renderer.instance_data_capacity(), 64 * 1024);
+        assert_eq!(renderer.path_scratch_capacity_bytes(), 0);
+        assert_eq!(image.pixels()[0], [0, 0, 255, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn wgpu_instance_texture_dimensions_cover_startup_growth_and_non_power_of_two_limits() {
+        assert_eq!(
+            WgpuRendererCore::instance_texture_dimensions(64 * 1024, 16_384),
+            (4_096, 1, 64 * 1024)
+        );
+        assert_eq!(
+            WgpuRendererCore::instance_texture_dimensions(512 * 1024, 16_384),
+            (16_384, 2, 512 * 1024)
+        );
+        assert_eq!(
+            WgpuRendererCore::instance_texture_dimensions(64 * 1024, 2_048),
+            (2_048, 2, 64 * 1024)
+        );
+        let (width, height, capacity) =
+            WgpuRendererCore::instance_texture_dimensions(64 * 1024, 2_000);
+        assert_eq!((width, height, capacity), (2_000, 3, 96_000));
+        assert_eq!(
+            WgpuRendererCore::instance_texture_dimensions(capacity, 2_000).2,
+            capacity
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn release_surface_attachments_drops_depth_path_scratch_and_retired_group_targets()
+    -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = recorded_group_scene(4.0, 4.0, 32.0, 24.0);
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(4.), gpui::px(4.)));
+        builder.line_to(gpui::point(gpui::px(28.), gpui::px(4.)));
+        builder.line_to(gpui::point(gpui::px(16.), gpui::px(20.)));
+        builder.close();
+        let path = builder.build()?;
+        scene.insert_primitive(PaintedPath::new(
+            path,
+            1.0,
+            ContentMask {
+                bounds: gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(64.), gpui::px(48.)),
+                },
+            },
+            gpui::blue().into(),
+        ));
+        scene.finish();
+
+        renderer.render_scene(&scene, device_size(64, 48))?;
+        renderer.retire_group_targets()?;
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 4);
+        assert_eq!(renderer.cached_group_target_count(), 1);
+        assert!(renderer.path_scratch_capacity_bytes() > 0);
+
+        renderer.release_surface_attachments();
+        assert_eq!(renderer.depth_texture_bytes(), 0);
+        assert_eq!(renderer.cached_group_target_count(), 0);
+        assert_eq!(renderer.path_scratch_capacity_bytes(), 0);
+
+        let recovered = renderer.render_scene_to_image(&scene, device_size(64, 48))?;
+        assert_eq!(recovered.size(), device_size(64, 48));
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 4);
+        Ok(())
     }
 }
 

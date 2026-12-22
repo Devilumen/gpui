@@ -120,11 +120,13 @@ impl WindowsWindowInner {
             WM_XBUTTONDOWN => {
                 self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
             }
-            WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Middle, lparam),
+            WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, wparam, lparam),
+            WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, wparam, lparam),
+            WM_MBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam),
             WM_XBUTTONUP => {
-                self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_up_msg)
+                self.handle_xbutton_msg(handle, wparam, lparam, |this, handle, button, lparam| {
+                    this.handle_mouse_up_msg(handle, button, wparam, lparam)
+                })
             }
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
@@ -525,11 +527,18 @@ impl WindowsWindowInner {
         &self,
         handle: HWND,
         button: MouseButton,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        // Client presses take the capture too; keep it while a caption press
-        // still owns it.
-        if !self.state.caption_button_press.get().is_held() {
+        const BUTTONS: MODIFIERKEYS_FLAGS = MODIFIERKEYS_FLAGS(
+            MK_LBUTTON.0 | MK_RBUTTON.0 | MK_MBUTTON.0 | MK_XBUTTON1.0 | MK_XBUTTON2.0,
+        );
+        let button_held = (MODIFIERKEYS_FLAGS(wparam.loword() as u32) & BUTTONS).0 != 0;
+
+        // Client presses take the capture too; keep it while another button is
+        // down, or a drag would stop at the window's edge and miss its release,
+        // and while a caption press still owns it.
+        if !button_held && !self.state.caption_button_press.get().is_held() {
             // SAFETY: Release the client press's capture on the receiving UI thread.
             unsafe { ReleaseCapture().log_err() };
         }
@@ -650,21 +659,20 @@ impl WindowsWindowInner {
             return Some(1);
         };
         let scale_factor = self.state.scale_factor.get();
-        let wheel_scroll_amount = match modifiers.shift {
-            true => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_chars
-                .get(),
-            false => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_lines
-                .get(),
+        const WHEEL_PAGESCROLL: u32 = u32::MAX;
+        let settings = &self.system_settings().mouse_wheel_settings;
+        let ticks = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = if modifiers.shift {
+            ScrollDelta::Lines(point(ticks * settings.wheel_scroll_chars.get() as f32, 0.0))
+        } else {
+            match settings.wheel_scroll_lines.get() {
+                WHEEL_PAGESCROLL => {
+                    let page = self.state.content_size().height;
+                    ScrollDelta::Pixels(point(px(0.), page * ticks))
+                }
+                lines => ScrollDelta::Lines(point(0.0, ticks * lines as f32)),
+            }
         };
-
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -672,16 +680,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -979,6 +978,12 @@ impl WindowsWindowInner {
         // titlebar while leaving client-area AccessKit nodes untouched.
         if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
             return Some(result);
+        }
+        // Calls made while the adapter is in use can pump messages, and the text
+        // services framework asks for the focused object while a window activates.
+        // Let `DefWindowProcW` answer those requests instead of borrowing again.
+        if self.state.a11y.is_busy() {
+            return None;
         }
         let result = self.state.a11y.with_adapter(|a11y| {
             a11y.adapter.handle_wm_getobject(

@@ -1218,7 +1218,7 @@ impl PlatformWindow for WindowsWindow {
                         0,
                         size.width.0 + left + right,
                         size.height.0 + top + bottom,
-                        SWP_NOMOVE,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -1667,6 +1667,10 @@ struct A11yState {
 }
 
 impl A11yState {
+    fn is_busy(&self) -> bool {
+        self.adapter.try_borrow_mut().is_err()
+    }
+
     fn with_adapter<T>(&self, f: impl FnOnce(&mut A11yAdapter) -> Option<T>) -> Option<T> {
         let result = self.adapter.borrow_mut().as_mut().and_then(f);
         self.flush_pending_focus();
@@ -2633,6 +2637,49 @@ mod tests {
                 let needs_vsync =
                     vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
                 anyhow::ensure!(!needs_vsync);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn an_accessibility_request_during_another_one_is_declined() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::{
+                Accessibility::UiaRootObjectId,
+                WindowsAndMessaging::{SendMessageW, WM_GETOBJECT},
+            },
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let request_root = || {
+                    // SAFETY: The HWND belongs to this UI thread and the message carries only values.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_GETOBJECT,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(UiaRootObjectId as isize)),
+                        )
+                    }
+                };
+                let in_use = inner.hold_accessibility_adapter();
+                let nested = request_root();
+                drop(in_use);
+                anyhow::ensure!(nested.0 == 0, "a busy adapter answered with {nested:?}");
+                anyhow::ensure!(
+                    request_root().0 != 0,
+                    "the adapter didn't answer once it was free"
+                );
                 Ok(())
             },
         )?
@@ -4117,6 +4164,51 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn resizing_a_background_window_keeps_it_in_the_background() -> anyhow::Result<()> {
+        use super::{GetActiveWindow, SW_SHOWNA, SetActiveWindow, ShowWindow};
+        use gpui::{Platform, WindowBounds, WindowKind};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, background, _| {
+                let active = open_on_private_desktop(cx, WindowKind::Normal).await?;
+                // SAFETY: Both HWNDs belong to this test thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(background, SW_SHOWNA);
+                    let _ = SetActiveWindow(active);
+                }
+                let stack = platform.window_stack();
+                anyhow::ensure!(stack.as_ref().map(Vec::len) == Some(2));
+                anyhow::ensure!(stack.as_ref().unwrap()[1] == cx.window_handle());
+
+                let requested = size(px(520.), px(360.));
+                update_and_wait(cx, |window| window.resize(requested)).await;
+
+                let (viewport, scale) =
+                    cx.update(|window, _| (window.viewport_size(), window.scale_factor()))?;
+                anyhow::ensure!(
+                    viewport.to_device_pixels(scale) == requested.to_device_pixels(scale)
+                );
+                anyhow::ensure!(
+                    platform.window_stack() == stack,
+                    "resizing raised the window"
+                );
+                // SAFETY: GetActiveWindow only queries the calling thread.
+                anyhow::ensure!(
+                    unsafe { GetActiveWindow() } == active,
+                    "resizing activated the window"
+                );
+                Ok(())
+            },
+        )?
     }
 
     #[test]
