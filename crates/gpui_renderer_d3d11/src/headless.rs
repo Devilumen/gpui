@@ -402,6 +402,51 @@ mod tests {
         Ok(())
     }
 
+    /// Rectangles skip the shader's work on corners and borders. An invisibly small corner
+    /// radius makes the same rectangle take the long way.
+    #[test]
+    fn gradients_look_the_same_with_and_without_the_shortcut_for_rectangles() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let bounds = gpui::Bounds {
+            origin: gpui::point(3.0.into(), 5.0.into()),
+            size: gpui::size(50.0.into(), 40.0.into()),
+        };
+        let mut render = |background: gpui::Background, corner_radius: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                order: 0,
+                border_style: gpui::BorderStyle::Solid,
+                bounds,
+                content_mask: gpui::ContentMask { bounds },
+                background,
+                border_color: gpui::Hsla::default(),
+                corner_radii: gpui::Corners::all(corner_radius.into()),
+                border_widths: gpui::Edges::default(),
+            });
+            scene.finish();
+            renderer.render_scene_to_image(&scene, device_size(60, 50))
+        };
+        for angle in [0.0, 45.0, 90.0, 200.0, -30.0, 400.0] {
+            for color_space in [gpui::ColorSpace::Srgb, gpui::ColorSpace::Oklab] {
+                for (start, end) in [(0.0, 1.0), (0.2, 0.7), (0.5, 0.5)] {
+                    let background = gpui::linear_gradient(
+                        angle,
+                        gpui::linear_color_stop(gpui::red(), start),
+                        gpui::linear_color_stop(gpui::blue().opacity(0.6), end),
+                    )
+                    .color_space(color_space);
+                    let rectangle = render(background, 0.0)?;
+                    assert!(
+                        rectangle == render(background, 1e-6)?,
+                        "{angle} degrees, {color_space:?}, stops at {start} and {end}"
+                    );
+                    assert!(rectangle != render(gpui::red().into(), 0.0)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn headless_renderer_reuses_target_for_same_size() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
