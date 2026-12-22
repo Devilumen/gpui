@@ -521,6 +521,9 @@ float quarter_ellipse_sdf(float2 pt, float2 radii) {
 **
 */
 
+// Marks quads without borders, which only need their corners cut off.
+static const uint BORDERLESS_QUAD_FLAG = 1u << 30;
+
 struct Quad {
     uint order;
     // The border style in the low 16 bits and the corner curve in the high 16 bits.
@@ -600,21 +603,45 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     bool aligned = all(frac(quad.bounds.origin) == 0.0) && all(frac(quad.bounds.size) == 0.0);
     bool simple = !is_shaped(quad)
         && (quad.background.tag == 0u || (quad.background.tag == 1u && aligned));
-    output.quad_id = quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
+    bool borderless = !has_border(quad.border_widths) && quad.border_color.a == 0.0
+        && quad.background.tag <= 1u;
+    output.quad_id = quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u)
+        | (borderless ? BORDERLESS_QUAD_FLAG : 0u);
     output.background = prepare_background(quad.background, quad.bounds);
     return output;
 }
 
-float4 quad_fragment(QuadFragmentInput input): SV_Target {
-    bool simple = (input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
-    // Not nested, or WARP spends more on every pixel of a solid rectangle.
-    [branch] if (simple && input.background.tag == 0u) {
-        return input.background.color0;
+float4 solid_or_gradient_color(QuadFragmentInput input) {
+    float4 color = input.background.color0;
+    [branch] if (input.background.tag != 0u) {
+        color = linear_gradient_color(input.background, input.position.xy);
     }
-    [branch] if (simple) {
-        return linear_gradient_color(input.background, input.position.xy);
-    }
+    return color;
+}
 
+float4 borderless_quad_color(QuadFragmentInput input) {
+    Quad quad = quads[input.quad_id & ~BORDERLESS_QUAD_FLAG];
+    float4 color = solid_or_gradient_color(input);
+
+    float2 half_size = quad.bounds.size / 2.0;
+    float2 center_to_point = input.position.xy - quad.bounds.origin - half_size;
+    float corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
+    float2 corner_to_point = abs(center_to_point) - half_size;
+    bool continuous = corner_curve(quad) == CORNER_CURVE_CONTINUOUS;
+    float corner_size = continuous ? CONTINUOUS_CORNER_REACH * corner_radius : corner_radius;
+    [branch] if (any(corner_to_point >= 0.0) || all(corner_to_point >= -corner_size)) {
+        float distance;
+        if (continuous && corner_radius > 0.0) {
+            distance = continuous_corner_sdf(corner_to_point, half_size, corner_radius);
+        } else {
+            distance = quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
+        }
+        color.a *= saturate(0.5 - distance);
+    }
+    return color;
+}
+
+float4 bordered_quad_color(QuadFragmentInput input) {
     Quad quad = quads[input.quad_id];
     float4 background =
         background_color(input.background, quad.background, quad.bounds, input.position.xy);
@@ -909,6 +936,20 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     }
 
     return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
+}
+
+// The cases are alternatives instead of early returns, or WARP makes every pixel pay for the
+// borders below the return it took.
+float4 quad_fragment(QuadFragmentInput input): SV_Target {
+    float4 color;
+    [branch] if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+        color = solid_or_gradient_color(input);
+    } else [branch] if ((input.quad_id & BORDERLESS_QUAD_FLAG) != 0u) {
+        color = borderless_quad_color(input);
+    } else {
+        color = bordered_quad_color(input);
+    }
+    return color;
 }
 
 /*

@@ -450,6 +450,52 @@ mod tests {
         Ok(())
     }
 
+    /// Quads without a border skip the work on borders. A border color that can't be seen,
+    /// because the border has no width and the quad is of the same color, makes the same quad
+    /// take the long way.
+    #[test]
+    fn borderless_quads_look_the_same_with_and_without_their_shortcut() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let color = gpui::red();
+        let mut render = |quad: &gpui::Quad, border_color| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                border_color,
+                ..*quad
+            });
+            scene.finish();
+            renderer.render_scene_to_image(&scene, device_size(70, 60))
+        };
+        for (x, y, width, height) in [(3.0, 5.0, 50.0, 40.0), (3.3, 5.6, 40.5, 20.2)] {
+            for corner_curve in [gpui::CornerCurve::Circular, gpui::CornerCurve::Continuous] {
+                for radii in [
+                    [6.0; 4],
+                    [10.1; 4],
+                    [0.0, 3.0, 8.0, 10.0],
+                    [0.0, 0.0, 9.0, 0.0],
+                ] {
+                    let [top_left, top_right, bottom_right, bottom_left] =
+                        radii.map(ScaledPixels::from);
+                    let quad = gpui::Quad {
+                        corner_curve,
+                        corner_radii: Corners {
+                            top_left,
+                            top_right,
+                            bottom_right,
+                            bottom_left,
+                        },
+                        ..solid_quad(x, y, width, height, color)
+                    };
+                    assert!(
+                        render(&quad, gpui::Hsla::default())? == render(&quad, color)?,
+                        "{corner_curve:?} corners of {radii:?} at {x}, {y}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn headless_renderer_reuses_target_for_same_size() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
