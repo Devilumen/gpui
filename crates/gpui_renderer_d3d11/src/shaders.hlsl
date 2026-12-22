@@ -568,15 +568,25 @@ struct QuadFragmentInput {
 };
 
 bool has_opaque_fill(Quad quad) {
-    return quad.background.tag == 0u && quad.background.solid.a >= 1.0;
+    Background background = quad.background;
+    if (background.tag == 1u) {
+        return min(background.colors[0].color.a, background.colors[1].color.a) >= 1.0;
+    }
+    return background.tag == 0u && background.solid.a >= 1.0;
+}
+
+// Edges on whole pixels need no antialiasing.
+bool is_aligned(Quad quad) {
+    return all(frac(quad.bounds.origin) == 0.0) && all(frac(quad.bounds.size) == 0.0);
 }
 
 // Only plain rectangles can skip the quad pass entirely. Shaped quads still
-// need it for their borders and rounded corners.
+// need it for their borders and rounded corners, and gradients for edges
+// between pixels.
 bool is_opaque_rectangle(Quad quad) {
     return has_opaque_fill(quad)
-        && !has_rounded_corners(quad.corner_radii)
-        && !has_border(quad.border_widths);
+        && !is_shaped(quad)
+        && (quad.background.tag == 0u || is_aligned(quad));
 }
 
 StructuredBuffer<Quad> quads: register(t1);
@@ -601,8 +611,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     output.position = device_position;
     output.position.z = quad_depth(quad_id);
     output.border_color = border_color;
-    // Edges on whole pixels need no antialiasing.
-    bool aligned = all(frac(quad.bounds.origin) == 0.0) && all(frac(quad.bounds.size) == 0.0);
+    bool aligned = is_aligned(quad);
     bool simple = !is_shaped(quad)
         && (quad.background.tag == 0u || (quad.background.tag == 1u && aligned));
     output.quad_id = quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
@@ -927,24 +936,23 @@ struct OpaqueQuadFragmentInput {
     nointerpolation float4 color: COLOR0;
 };
 
-OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
-    uint quad_id = batch_start_index - instance_id;
-    Quad quad = quads[quad_id];
+struct OpaqueGradientFragmentInput {
+    float4 position: SV_Position;
+    PreparedBackground background;
+};
 
-    OpaqueQuadFragmentInput output;
+float4 opaque_quad_position(uint vertex_id, uint quad_id, Quad quad) {
     // On sparse WARP updates the depth mask already rejects most pixels.
     // Rasterizing extra interiors across the gaps costs more than it saves.
-    bool shaped = is_shaped(quad);
-    if (!has_opaque_fill(quad) || (shaped && sparse_damage != 0u)) {
-        output.position = CULLED_POSITION;
-        output.color = float4(0.0, 0.0, 0.0, 0.0);
-        return output;
+    bool only_interior = !is_opaque_rectangle(quad);
+    if (!has_opaque_fill(quad) || (only_interior && sparse_damage != 0u)) {
+        return CULLED_POSITION;
     }
 
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     ClippedVertex vertex = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
 
-    if (shaped) {
+    if (only_interior) {
         // quad_fragment returns the fill away from borders and curves. A curve
         // needs both coordinates near a corner, so inset only the longer axis
         // by its reach. Leave one extra pixel for antialiasing and snapping.
@@ -965,14 +973,40 @@ OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint ins
         vertex.position = min(max(vertex.position, start), end);
     }
 
-    output.position = to_device_position_impl(vertex.position);
-    output.position.z = quad_depth(quad_id);
+    float4 position = to_device_position_impl(vertex.position);
+    position.z = quad_depth(quad_id);
+    return position;
+}
+
+OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    uint quad_id = batch_start_index - instance_id;
+    Quad quad = quads[quad_id];
+
+    OpaqueQuadFragmentInput output;
+    output.position =
+        quad.background.tag == 0u ? opaque_quad_position(vertex_id, quad_id, quad) : CULLED_POSITION;
     output.color = hsla_to_rgba(quad.background.solid);
     return output;
 }
 
 float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
     return input.color;
+}
+
+// Gradients have shaders of their own, or WARP spends more on every pixel of a solid quad.
+OpaqueGradientFragmentInput opaque_gradient_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    uint quad_id = batch_start_index - instance_id;
+    Quad quad = quads[quad_id];
+
+    OpaqueGradientFragmentInput output;
+    output.position =
+        quad.background.tag == 1u ? opaque_quad_position(vertex_id, quad_id, quad) : CULLED_POSITION;
+    output.background = prepare_background(quad.background, quad.bounds);
+    return output;
+}
+
+float4 opaque_gradient_fragment(OpaqueGradientFragmentInput input): SV_Target {
+    return float4(linear_gradient_color(input.background, input.position.xy).rgb, 1.0);
 }
 
 /*

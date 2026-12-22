@@ -612,6 +612,71 @@ mod tests {
         Ok(())
     }
 
+    fn assert_nearly_equal(actual: &gpui::BgraImage, expected: &gpui::BgraImage, case: &str) {
+        for (index, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
+            assert!(
+                a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2),
+                "{case}: {a:?} instead of {b:?} at pixel {index}"
+            );
+        }
+    }
+
+    /// Without the opaque pass, dithering leaves an opaque gradient at least 99.4% opaque,
+    /// so what's behind it can change a color by up to two steps.
+    #[test]
+    fn opaque_pass_draws_gradients_like_the_quad_pass() -> Result<()> {
+        use gpui::{ColorSpace, WindowBackgroundAppearance, linear_color_stop, linear_gradient};
+
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(128, 128))?;
+        let mut behind = solid_quad(0.0, 0.0, 128.0, 128.0, gpui::blue());
+        behind.background = gpui::checkerboard(gpui::white(), 5.0);
+        let above = solid_quad(21.0, 28.0, 64.0, 46.0, gpui::green().opacity(0.5));
+        for (start_alpha, is_opaque) in [(1.0, true), (0.9, false)] {
+            for color_space in [ColorSpace::Srgb, ColorSpace::Oklab] {
+                for angle in [0.0, 60.0, 200.0] {
+                    // The last one is invisibly small, to draw a rectangle in both passes.
+                    for (origin, radius) in [(3.0, 12.0), (3.25, 0.0), (3.0, 1e-6)] {
+                        let mut card = solid_quad(origin, origin, 90.0, 60.0, gpui::red());
+                        card.corner_radii = Corners::all(radius.into());
+                        card.background = linear_gradient(
+                            angle,
+                            linear_color_stop(gpui::red().opacity(start_alpha), 0.2),
+                            linear_color_stop(gpui::green(), 0.9),
+                        )
+                        .color_space(color_space);
+                        let case = format!(
+                            "alpha {start_alpha}, {color_space:?}, {angle} degrees, \
+                             at {origin}, radius {radius}"
+                        );
+                        let quads = scene(&[behind.into(), card.into(), above.into()]);
+                        let (opaque, expected) = renderer.isolated_quad_passes(&quads)?;
+                        assert_eq!(
+                            opaque.pixels()[34 * 128 + 48][3] == 255,
+                            is_opaque,
+                            "{case}"
+                        );
+                        assert_eq!(opaque.pixels()[0], [0; 4], "{case}");
+                        renderer.render(&quads, [0.0; 4])?;
+                        let actual =
+                            renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+                        assert_nearly_equal(&actual, &expected, &case);
+
+                        if radius == 1e-6 {
+                            card.corner_radii = Corners::default();
+                            let quads = scene(&[behind.into(), card.into(), above.into()]);
+                            renderer.render(&quads, [0.0; 4])?;
+                            let rectangle =
+                                renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+                            assert_nearly_equal(&rectangle, &expected, &case);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn insert_image(renderer: &D3D11Renderer, key: &AtlasKey, bgra: [u8; 4]) -> Result<AtlasTile> {
         let bytes = bgra.repeat(16 * 16);
         renderer

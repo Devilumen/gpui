@@ -392,7 +392,7 @@ impl D3D11Renderer {
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
-        self.draw_opaque_quads(count)?;
+        self.draw_opaque_quads(&scene.quads)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.draw_quads(0, count)?;
@@ -678,7 +678,7 @@ impl D3D11Renderer {
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(&scene.quads)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -850,7 +850,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(&self, quads: &[Quad]) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -859,7 +859,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            quads,
         )
     }
 
@@ -1582,6 +1582,8 @@ impl<T> PipelineState<T> {
 struct OpaqueQuadPipeline {
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
+    gradient_vertex: ID3D11VertexShader,
+    gradient_fragment: ID3D11PixelShader,
     blend_state: ID3D11BlendState,
     depth_stencil_state: ID3D11DepthStencilState,
 }
@@ -1596,9 +1598,19 @@ impl OpaqueQuadPipeline {
             device,
             shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?,
         )?;
+        let gradient_vertex = create_vertex_shader(
+            device,
+            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Vertex)?,
+        )?;
+        let gradient_fragment = create_fragment_shader(
+            device,
+            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Fragment)?,
+        )?;
         Ok(OpaqueQuadPipeline {
             vertex,
             fragment,
+            gradient_vertex,
+            gradient_fragment,
             blend_state: create_opaque_blend_state(device)?,
             depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)?,
         })
@@ -1611,11 +1623,12 @@ impl OpaqueQuadPipeline {
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        quads: &[Quad],
     ) -> Result<()> {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return Ok(());
         }
+        let quad_count = quads.len() as u32;
         quad_pipeline.ensure_range(0, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
@@ -1630,6 +1643,16 @@ impl OpaqueQuadPipeline {
             &self.depth_stencil_state,
         );
         unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
+        if quads
+            .iter()
+            .any(|quad| quad.background.as_solid().is_none())
+        {
+            unsafe {
+                device_context.VSSetShader(&self.gradient_vertex, None);
+                device_context.PSSetShader(&self.gradient_fragment, None);
+                device_context.DrawInstanced(4, quad_count, 0, 0);
+            }
+        }
         Ok(())
     }
 }
@@ -2093,6 +2116,7 @@ pub(crate) mod shader_resources {
     pub(crate) enum ShaderModule {
         Quad,
         OpaqueQuad,
+        OpaqueGradient,
         Shadow,
         Underline,
         PathTile,
@@ -2119,6 +2143,12 @@ pub(crate) mod shader_resources {
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
             (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),
             (ShaderModule::OpaqueQuad, ShaderStage::Fragment) => compiled_shader!("opaque_quad_ps"),
+            (ShaderModule::OpaqueGradient, ShaderStage::Vertex) => {
+                compiled_shader!("opaque_gradient_vs")
+            }
+            (ShaderModule::OpaqueGradient, ShaderStage::Fragment) => {
+                compiled_shader!("opaque_gradient_ps")
+            }
             (ShaderModule::Shadow, ShaderStage::Vertex) => compiled_shader!("shadow_vs"),
             (ShaderModule::Shadow, ShaderStage::Fragment) => compiled_shader!("shadow_ps"),
             (ShaderModule::Underline, ShaderStage::Vertex) => compiled_shader!("underline_vs"),
