@@ -33,6 +33,58 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
 }
 
+/// How many replaced tiles are worth telling apart from an atlas that changed everywhere.
+const MAX_TRACKED_CHANGES: usize = 64;
+
+/// The parts of the atlas whose pixels may differ from the last drawn frame.
+pub(crate) enum AtlasChanges {
+    Tiles(Vec<(AtlasTextureId, Bounds<DevicePixels>)>),
+    Everything,
+}
+
+impl Default for AtlasChanges {
+    fn default() -> Self {
+        Self::Tiles(Vec::new())
+    }
+}
+
+impl AtlasChanges {
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Tiles(tiles) => tiles.is_empty(),
+            Self::Everything => false,
+        }
+    }
+
+    pub(crate) fn touches(&self, tile: &AtlasTile) -> bool {
+        match self {
+            Self::Tiles(tiles) => tiles.iter().any(|(texture, bounds)| {
+                *texture == tile.texture_id && bounds.intersects(&tile.bounds)
+            }),
+            Self::Everything => true,
+        }
+    }
+
+    fn add(&mut self, texture: AtlasTextureId, bounds: Bounds<DevicePixels>) {
+        match self {
+            Self::Tiles(tiles) if tiles.len() < MAX_TRACKED_CHANGES => {
+                tiles.push((texture, bounds))
+            }
+            Self::Tiles(_) | Self::Everything => *self = Self::Everything,
+        }
+    }
+
+    fn add_texture(&mut self, texture: AtlasTextureId) {
+        self.add(
+            texture,
+            Bounds {
+                origin: Point::default(),
+                size: MAX_ATLAS_SIZE,
+            },
+        );
+    }
+}
+
 pub(crate) struct DirectXAtlas {
     state: RefCell<AtlasState<DirectXAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
@@ -44,6 +96,7 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    changes: AtlasChanges,
 }
 
 struct DirectXAtlasTexture {
@@ -66,6 +119,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            changes: AtlasChanges::default(),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
@@ -87,6 +141,11 @@ impl DirectXAtlas {
         Some(texture.view.clone())
     }
 
+    /// Returns what changed in the atlas since the last call.
+    pub(crate) fn take_changes(&self) -> AtlasChanges {
+        std::mem::take(&mut self.state.borrow_mut().backend.changes)
+    }
+
     pub(crate) fn handle_device_lost(
         &self,
         device: &ID3D11Device,
@@ -98,6 +157,7 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.changes = AtlasChanges::Everything;
         });
     }
 }
@@ -157,6 +217,7 @@ impl AtlasBackend for DirectXAtlasTextures {
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
         texture.upload(&self.device_context, tile.bounds, bytes);
+        self.changes.add(tile.texture_id, tile.bounds);
         Ok(tile)
     }
 
@@ -178,6 +239,7 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
+                self.changes.add_texture(texture.id);
             } else {
                 *texture_slot = Some(texture);
             }
@@ -313,6 +375,7 @@ impl DirectXAtlasTextures {
             view,
             live_atlas_keys: 0,
         };
+        self.changes.add_texture(atlas_texture.id);
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
             texture_list.textures.get_mut(ix).unwrap().as_mut()

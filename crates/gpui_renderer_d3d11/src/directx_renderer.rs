@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -66,6 +66,7 @@ use windows::{
 };
 
 use crate::FontRenderingParams;
+use crate::damage::{FrameDamage, FrameTarget, Region};
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
@@ -119,6 +120,8 @@ pub struct D3D11Renderer {
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
 
+    damage: FrameDamage,
+
     /// Declared last because dropping it flushes the context, which has to happen
     /// after the fields above release their resources.
     devices: Option<DirectXRendererDevices>,
@@ -133,6 +136,8 @@ pub(crate) struct DirectXRendererDevices {
     device_context1: Option<ID3D11DeviceContext1>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
+    /// Whether the processor draws the frames, as on machines without a GPU.
+    is_software: bool,
 }
 
 struct DirectXResources {
@@ -207,6 +212,9 @@ impl DirectXRendererDevices {
         };
         let annotation = device_context.cast().ok();
         let device_context1 = device_context.cast().ok();
+        // SAFETY: the adapter is a live COM object.
+        let is_software = unsafe { adapter.GetDesc1() }
+            .is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
 
         Ok(Self {
             adapter: adapter.clone(),
@@ -216,6 +224,7 @@ impl DirectXRendererDevices {
             device_context1,
             dxgi_device,
             annotation,
+            is_software,
         })
     }
 }
@@ -302,6 +311,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            damage: FrameDamage::default(),
         })
     }
 
@@ -340,13 +350,31 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(
+        &self,
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+        region: Option<Region>,
+    ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
-        let device_context = &self
-            .devices
-            .as_ref()
-            .expect("devices missing")
-            .device_context;
+        let devices = self.devices.as_ref().expect("devices missing");
+        let device_context = &devices.device_context;
+        // Clearing part of a target takes Direct3D 11.1.
+        let partial = devices.device_context1.as_ref().zip(region);
+        let scissor = match partial {
+            Some((_, region)) => RECT {
+                left: region.left,
+                top: region.top,
+                right: region.right,
+                bottom: region.bottom,
+            },
+            None => RECT {
+                left: 0,
+                top: 0,
+                right: self.width as i32,
+                bottom: self.height as i32,
+            },
+        };
         let FontRenderingParams {
             gamma_ratios,
             grayscale_enhanced_contrast,
@@ -367,13 +395,18 @@ impl D3D11Renderer {
             }],
         )?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
+            let render_target_view = resources
+                .render_target_view
+                .as_ref()
+                .context("missing render target view")?;
+            match partial {
+                Some((device_context1, _)) => device_context1.ClearView(
+                    render_target_view,
+                    clear_color,
+                    Some(slice::from_ref(&scissor)),
+                ),
+                None => device_context.ClearRenderTargetView(render_target_view, clear_color),
+            }
             device_context.ClearDepthStencilView(
                 resources
                     .depth_stencil_view
@@ -388,6 +421,7 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
             device_context.RSSetState(&self.globals.rasterizer);
+            device_context.RSSetScissorRects(Some(slice::from_ref(&scissor)));
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
@@ -476,6 +510,7 @@ impl D3D11Renderer {
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
+        self.damage.reset();
         Ok(())
     }
 
@@ -494,14 +529,66 @@ impl D3D11Renderer {
         self.present()
     }
 
-    /// Clear the render target to `clear_color` and encode every
-    /// primitive batch of `scene` into it, without presenting. Shared by
-    /// [`draw`](Self::draw) (which then presents) and
+    /// Draws `scene` over `clear_color` into the render target, without presenting.
+    /// Shared by [`draw`](Self::draw) (which then presents) and
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
+    ///
+    /// Without a GPU, windows only redraw what their next buffer doesn't show yet. With one,
+    /// finding the changes takes more processor time than it saves. Offscreen frames are
+    /// drawn from scratch, so that each of them can be measured.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        let is_software = self
+            .devices
+            .as_ref()
+            .is_some_and(|devices| devices.is_software);
+        match self.target {
+            RenderTargetKind::Window { .. } if is_software => {
+                self.render_changes(scene, clear_color, BUFFER_COUNT)
+            }
+            RenderTargetKind::Window { .. } => self.render_region(scene, clear_color, None),
+            #[cfg(any(test, feature = "headless-renderer"))]
+            RenderTargetKind::Offscreen => self.render_region(scene, clear_color, None),
+        }
+    }
+
+    /// Redraws what changed since the render target was last drawn, `buffer_count` frames ago.
+    pub(crate) fn render_changes(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        buffer_count: usize,
+    ) -> Result<()> {
+        let region = self.damage.advance(
+            scene,
+            &self.atlas.take_changes(),
+            FrameTarget {
+                width: self.width,
+                height: self.height,
+                clear_color,
+            },
+            buffer_count,
+        );
+        if region.is_empty() {
+            return Ok(());
+        }
+        let result = self.render_region(scene, clear_color, Some(region));
+        if result.is_err() {
+            self.damage.reset();
+        }
+        result
+    }
+
+    /// Clear `region` of the render target, or all of it, to `clear_color` and encode
+    /// every primitive batch of `scene` into it.
+    pub(crate) fn render_region(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        region: Option<Region>,
+    ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
+        self.pre_draw(&clear_color, depth_scale, region)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -604,6 +691,8 @@ impl D3D11Renderer {
             "render_to_image unavailable while recovering from a lost device"
         );
         self.render(scene, clear_color(background_appearance))?;
+        // Without a present, the next frame draws into this buffer again.
+        self.damage.reset();
         self.read_render_target(background_appearance)
     }
 
@@ -717,6 +806,7 @@ impl D3D11Renderer {
         }
         self.width = width;
         self.height = height;
+        self.damage.reset();
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1694,7 +1784,7 @@ fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerStat
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: true.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };

@@ -2510,6 +2510,7 @@ dependencies = [
  "gpui_util",
  "itertools 0.14.0",
  "log",
+ "rustc-hash 2.1.4",
  "windows",
 ]
 

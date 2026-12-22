@@ -306,7 +306,9 @@ mod profiler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::PlatformHeadlessRenderer;
+    use gpui::{
+        AtlasKey, AtlasTile, Bounds, ContentMask, Corners, PlatformHeadlessRenderer, ScaledPixels,
+    };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::core::{GUID, IUnknown, Interface};
 
@@ -319,7 +321,7 @@ mod tests {
 
     #[cfg(feature = "bench-support")]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> gpui::Quad {
-        use gpui::{BorderStyle, Bounds, ContentMask, Corners, Edges, Point, Quad};
+        use gpui::{BorderStyle, Edges, Point, Quad};
 
         let bounds = Bounds {
             origin: Point {
@@ -415,6 +417,195 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(renderer.render_target(), first);
+        Ok(())
+    }
+
+    /// Pseudorandom numbers that are the same in every run.
+    struct Random(u32);
+
+    impl Random {
+        fn below(&mut self, end: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 % end
+        }
+
+        fn bounds(&mut self) -> Bounds<ScaledPixels> {
+            scaled_bounds(
+                self.below(220) as f32 / 2.0 - 10.0,
+                self.below(220) as f32 / 2.0 - 10.0,
+                self.below(80) as f32 / 2.0,
+                self.below(80) as f32 / 2.0,
+            )
+        }
+
+        fn color(&mut self) -> gpui::Hsla {
+            let alpha = [0.3, 0.7, 1.0][self.below(3) as usize];
+            gpui::hsla(self.below(100) as f32 / 100.0, 1.0, 0.5, alpha)
+        }
+
+        fn primitive(&mut self, tile: gpui::AtlasTile) -> gpui::Primitive {
+            let bounds = self.bounds();
+            let content_mask = ContentMask {
+                bounds: if self.below(3) == 0 {
+                    self.bounds()
+                } else {
+                    scaled_bounds(0.0, 0.0, 128.0, 128.0)
+                },
+            };
+            let color = self.color();
+            let corner_radii = Corners::all((self.below(12) as f32).into());
+            match self.below(5) {
+                0 => gpui::Shadow {
+                    order: 0,
+                    blur_radius: (self.below(6) as f32).into(),
+                    bounds,
+                    corner_radii,
+                    content_mask,
+                    color,
+                    shape_bounds: bounds,
+                    shape_corner_radii: corner_radii,
+                    inset: false.into(),
+                    pad: 0,
+                }
+                .into(),
+                1 => gpui::Underline {
+                    order: 0,
+                    wave_thickness: 1.0.into(),
+                    bounds,
+                    content_mask,
+                    color,
+                    thickness: 1.0.into(),
+                    wavy: (self.below(2) == 0).into(),
+                }
+                .into(),
+                2 => gpui::PolychromeSprite {
+                    order: 0,
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 0.8,
+                    bounds,
+                    content_mask,
+                    corner_radii,
+                }
+                .into(),
+                _ => gpui::Quad {
+                    order: 0,
+                    border_style: gpui::BorderStyle::Solid,
+                    bounds,
+                    content_mask,
+                    background: color.into(),
+                    border_color: self.color(),
+                    corner_radii,
+                    border_widths: gpui::Edges::all((self.below(3) as f32).into()),
+                }
+                .into(),
+            }
+        }
+    }
+
+    fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: gpui::point(x.into(), y.into()),
+            size: gpui::size(width.into(), height.into()),
+        }
+    }
+
+    fn scene(primitives: &[gpui::Primitive]) -> Scene {
+        let mut scene = Scene::default();
+        for primitive in primitives {
+            scene.insert_primitive(primitive.clone());
+        }
+        scene.finish();
+        scene
+    }
+
+    fn insert_image(renderer: &D3D11Renderer, key: &AtlasKey, bgra: [u8; 4]) -> Result<AtlasTile> {
+        let bytes = bgra.repeat(16 * 16);
+        renderer
+            .sprite_atlas()
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((device_size(16, 16), bytes.as_slice().into())))
+            })?
+            .context("the atlas has no room for the image")
+    }
+
+    fn image_key(id: usize) -> AtlasKey {
+        AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(id),
+            frame_index: 0,
+        })
+    }
+
+    /// Redraws what changed, and returns the result next to a frame drawn from scratch.
+    fn partial_and_full(
+        renderer: &mut D3D11Renderer,
+        scene: &Scene,
+    ) -> Result<(gpui::BgraImage, gpui::BgraImage)> {
+        let opaque = gpui::WindowBackgroundAppearance::Opaque;
+        renderer.render_changes(scene, CLEAR_COLOR, 1)?;
+        let partial = renderer.read_render_target(opaque)?;
+        renderer.render_region(scene, CLEAR_COLOR, None)?;
+        Ok((partial, renderer.read_render_target(opaque)?))
+    }
+
+    #[test]
+    fn redrawing_changes_matches_redrawing_everything() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(128, 128))?;
+        let tile = insert_image(&renderer, &image_key(1), [40, 90, 200, 255])?;
+        let mut random = Random(0x5eed);
+        let mut primitives = (0..24).map(|_| random.primitive(tile)).collect::<Vec<_>>();
+        for frame in 0..200 {
+            for _ in 0..=random.below(2) {
+                let at = random.below(primitives.len() as u32) as usize;
+                let other = random.below(primitives.len() as u32) as usize;
+                match random.below(4) {
+                    0 => primitives.swap(at, other),
+                    1 => primitives[at] = random.primitive(tile),
+                    2 => primitives.insert(at, random.primitive(tile)),
+                    _ => drop(primitives.remove(at)),
+                }
+                if primitives.len() < 12 {
+                    primitives.push(random.primitive(tile));
+                }
+            }
+            let (partial, full) = partial_and_full(&mut renderer, &scene(&primitives))?;
+            assert!(partial == full, "frame {frame} differs");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sprites_are_redrawn_when_their_atlas_tile_is_replaced() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(64, 64))?;
+        let (kept, replaced) = (image_key(1), image_key(2));
+        insert_image(&renderer, &kept, [0, 0, 0, 255])?;
+        let bounds = scaled_bounds(8.0, 8.0, 16.0, 16.0);
+        let sprite = |tile| {
+            gpui::Primitive::from(gpui::PolychromeSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                grayscale: false.into(),
+                opacity: 1.0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::default(),
+            })
+        };
+
+        let red = insert_image(&renderer, &replaced, [0, 0, 255, 255])?;
+        let (before, _) = partial_and_full(&mut renderer, &scene(&[sprite(red)]))?;
+        renderer.sprite_atlas().remove(&replaced);
+        let blue = insert_image(&renderer, &replaced, [255, 0, 0, 255])?;
+        assert_eq!(red.bounds, blue.bounds, "the atlas should reuse the tile");
+        let (partial, full) = partial_and_full(&mut renderer, &scene(&[sprite(red)]))?;
+        assert!(partial == full);
+        assert!(partial != before);
         Ok(())
     }
 
