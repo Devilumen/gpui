@@ -19,7 +19,7 @@ use gpui::{
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
 };
 #[cfg(debug_assertions)]
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
@@ -131,6 +131,7 @@ pub struct D3D11Renderer {
 
     width: u32,
     height: u32,
+    is_live_resize: bool,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
@@ -171,6 +172,10 @@ struct DirectXResources {
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
     depth_format: DXGI_FORMAT,
+    /// The size of the render target and the depth buffer. During a live resize they are larger
+    /// than the window, which cuts off what doesn't fit.
+    width: u32,
+    height: u32,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -274,6 +279,9 @@ fn supports_depth_clear_view(device: &ID3D11Device) -> bool {
     };
     result.is_ok() && options.ClearViewAlsoSupportsDepthOnlyFormats.as_bool()
 }
+
+/// During a live resize the render target grows in steps of this many pixels.
+const LIVE_RESIZE_STEP: u32 = 256;
 
 /// A smaller interior isn't worth clearing. The quad pass draws it with the edges.
 const MIN_CLEARED_INTERIOR: i64 = 1024;
@@ -439,6 +447,7 @@ impl D3D11Renderer {
             invalidate_devices,
             width: 1,
             height: 1,
+            is_live_resize: false,
             skip_draws: false,
             damage: FrameDamage::default(),
             presented: None,
@@ -610,6 +619,34 @@ impl D3D11Renderer {
                 device_context.ClearRenderTargetView(render_target_view, clear_color);
                 device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, 0.0, 0);
             }
+            if let Some(context) = devices.device_context1.as_ref() {
+                // A window that grows uncovers the spare part before its next frame. Leave it
+                // empty, as if the buffers ended with the window.
+                let [width, height] = [self.width, self.height].map(|side| side as i32);
+                let [full_width, full_height] =
+                    [resources.width, resources.height].map(|side| side as i32);
+                let beside = RECT {
+                    left: width,
+                    top: 0,
+                    right: full_width,
+                    bottom: height,
+                };
+                let below = RECT {
+                    left: 0,
+                    top: height,
+                    right: full_width,
+                    bottom: full_height,
+                };
+                for spare in [beside, below] {
+                    if spare.left < spare.right && spare.top < spare.bottom {
+                        context.ClearView(
+                            render_target_view,
+                            &[0.0; 4],
+                            Some(slice::from_ref(&spare)),
+                        );
+                    }
+                }
+            }
             device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
                 resources.depth_stencil_view.as_ref(),
@@ -635,8 +672,8 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         let (texture, view) = create_depth_stencil_texture_and_view(
             &devices.device,
-            self.width,
-            self.height,
+            resources.width,
+            resources.height,
             depth_format,
         )?;
         resources.depth_stencil_texture = texture;
@@ -789,6 +826,10 @@ impl D3D11Renderer {
     /// finding the changes takes more processor time than it saves. Offscreen frames are
     /// drawn from scratch, so that each of them can be measured.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        if !self.is_live_resize && self.has_spare_size() {
+            self.damage.reset();
+            self.resize_target(self.width, self.height)?;
+        }
         let software_buffer_count = self
             .devices
             .as_ref()
@@ -969,12 +1010,14 @@ impl D3D11Renderer {
             .as_ref()
             .context("render target missing")?;
 
-        // A CPU-readable copy of the render target.
+        // A CPU-readable copy of the part of the render target that a window shows.
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { render_target.GetDesc(&mut desc) };
-        let width = desc.Width;
-        let height = desc.Height;
+        let width = self.width;
+        let height = self.height;
         let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -990,7 +1033,18 @@ impl D3D11Renderer {
         let mut staging: Option<ID3D11Texture2D> = None;
         unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
         let staging = staging.context("creating staging texture")?;
-        unsafe { context.CopyResource(&staging, render_target) };
+        let shown = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: width,
+            bottom: height,
+            back: 1,
+        };
+        // SAFETY: both textures are live and have the same format, and `shown` lies within both.
+        unsafe {
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, render_target, 0, Some(&shown));
+        }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
@@ -1145,6 +1199,57 @@ impl D3D11Renderer {
         self.damage.reset();
         self.presented = None;
 
+        if !self.is_live_resize {
+            return self.resize_target(width, height);
+        }
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let fits = |shown: u32, available: u32| {
+            shown <= available && available - shown < 2 * LIVE_RESIZE_STEP
+        };
+        if fits(width, resources.width) && fits(height, resources.height) {
+            resources.viewport = viewport(width, height);
+            return Ok(());
+        }
+        let with_spare = |shown: u32| {
+            shown
+                .next_multiple_of(LIVE_RESIZE_STEP)
+                .min(max_dimension as u32)
+        };
+        self.resize_target(with_spare(width), with_spare(height))
+    }
+
+    /// Keeps the render target larger than the window while the user drags its edge.
+    ///
+    /// Every step of the drag changes the size, and replacing the buffers takes longer than drawing
+    /// a simple frame. Frames start in the top left corner of the buffers and the window cuts off
+    /// the rest, so the same buffers fit many sizes. The first frame after the drag goes back to
+    /// buffers of the window's size.
+    ///
+    /// Returns whether the buffers are still larger than the window, so that it needs that frame.
+    pub fn set_live_resize(&mut self, is_live_resize: bool) -> bool {
+        self.is_live_resize = is_live_resize;
+        !is_live_resize && self.has_spare_size()
+    }
+
+    /// The size of the render target, which is larger than the window during a live resize.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub fn target_size(&self) -> Option<Size<DevicePixels>> {
+        let resources = self.resources.as_ref()?;
+        Some(Size {
+            width: DevicePixels(resources.width as i32),
+            height: DevicePixels(resources.height as i32),
+        })
+    }
+
+    fn has_spare_size(&self) -> bool {
+        self.resources.as_ref().is_some_and(|resources| {
+            (resources.width, resources.height) != (self.width, self.height)
+        })
+    }
+
+    /// Replaces the render target with one of this size, into which frames of the window's size
+    /// are drawn.
+    fn resize_target(&mut self, width: u32, height: u32) -> Result<()> {
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
@@ -1171,6 +1276,7 @@ impl D3D11Renderer {
         }
 
         resources.recreate_resources(devices, width, height)?;
+        resources.viewport = viewport(self.width, self.height);
 
         unsafe {
             devices.device_context.OMSetRenderTargets(
@@ -1535,6 +1641,8 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             depth_format,
+            width,
+            height,
             viewport,
         })
     }
@@ -1563,6 +1671,8 @@ impl DirectXResources {
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
+        self.width = width;
+        self.height = height;
         self.viewport = viewport;
         Ok(())
     }
@@ -2147,13 +2257,12 @@ fn create_resources(
         create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
     let (depth_stencil_texture, depth_stencil_view) =
         create_depth_stencil_texture_and_view(&devices.device, width, height, depth_format)?;
-    let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((
         render_target,
         render_target_view,
         depth_stencil_texture,
         depth_stencil_view,
-        viewport,
+        viewport(width, height),
     ))
 }
 
@@ -2193,17 +2302,15 @@ fn create_render_target_and_its_view(
 }
 
 #[inline]
-fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -> D3D11_VIEWPORT {
-    let viewport = [D3D11_VIEWPORT {
+fn viewport(width: u32, height: u32) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT {
         TopLeftX: 0.0,
         TopLeftY: 0.0,
-        Width: width,
-        Height: height,
+        Width: width as f32,
+        Height: height as f32,
         MinDepth: 0.0,
         MaxDepth: 1.0,
-    }];
-    unsafe { device_context.RSSetViewports(Some(&viewport)) };
-    viewport[0]
+    }
 }
 
 #[inline]
@@ -2631,6 +2738,66 @@ mod tests {
             mask,
             gpui::blue().into(),
         ))
+    }
+
+    #[test]
+    fn a_live_resize_keeps_the_render_target() -> Result<()> {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 2000.0, 2000.0, gpui::red()));
+        scene.insert_primitive(solid_quad(
+            20.0,
+            10.0,
+            350.0,
+            90.0,
+            gpui::blue().opacity(0.5),
+        ));
+        scene.finish();
+        let target_size = |renderer: &D3D11Renderer| {
+            let size = renderer.target_size().expect("render target missing");
+            (size.width.0, size.height.0)
+        };
+
+        let mut renderer = test_renderer(300, 200)?;
+        assert!(!renderer.set_live_resize(true));
+        renderer.try_resize(gpui::size(DevicePixels(310), DevicePixels(210)))?;
+        assert_eq!(target_size(&renderer), (512, 256));
+        let target = renderer.render_target();
+        // A new depth buffer has the size of the target too, or it wouldn't cover larger frames.
+        renderer.use_depth_format(DXGI_FORMAT_D32_FLOAT)?;
+        let mut depth = D3D11_TEXTURE2D_DESC::default();
+        let resources = renderer.resources.as_ref().expect("resources missing");
+        // SAFETY: the texture is alive, and the description outlives the call.
+        unsafe { resources.depth_stencil_texture.GetDesc(&mut depth) };
+        assert_eq!((depth.Width, depth.Height), (512, 256));
+        for (width, height) in [(301, 200), (512, 256), (257, 140), (400, 150)] {
+            renderer.try_resize(gpui::size(DevicePixels(width), DevicePixels(height)))?;
+            renderer.render(&scene, TEST_CLEAR_COLOR)?;
+            assert!(renderer.render_target() == target);
+            let image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+            let mut exact = test_renderer(width, height)?;
+            exact.render(&scene, TEST_CLEAR_COLOR)?;
+            assert!(image == exact.read_render_target(WindowBackgroundAppearance::Opaque)?);
+        }
+
+        // What the window doesn't show yet is empty, whatever the larger frames drew there.
+        (renderer.width, renderer.height) = (512, 256);
+        let target = renderer.read_render_target(WindowBackgroundAppearance::Transparent)?;
+        for (index, pixel) in target.pixels().iter().enumerate() {
+            let is_shown = index % 512 < 400 && index / 512 < 150;
+            assert_eq!(*pixel != [0; 4], is_shown, "pixel {index}");
+        }
+        (renderer.width, renderer.height) = (400, 150);
+
+        // A target that is much too small or too large is replaced.
+        for (side, expected) in [(1300, 1536), (1025, 1536), (1000, 1024), (20, 256)] {
+            renderer.try_resize(gpui::size(DevicePixels(side), DevicePixels(side)))?;
+            assert_eq!(target_size(&renderer), (expected, expected));
+        }
+
+        assert!(renderer.set_live_resize(false));
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        assert_eq!(target_size(&renderer), (20, 20));
+        Ok(())
     }
 
     #[test]

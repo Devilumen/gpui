@@ -103,8 +103,19 @@ impl WindowsWindowInner {
             WM_MOVE => self.handle_move_msg(handle),
             WM_SIZE => self.handle_size_msg(wparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
-            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
-            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+            WM_ENTERSIZEMOVE => {
+                self.state.renderer.borrow_mut().set_live_resize(true);
+                self.handle_size_move_loop(handle)
+            }
+            WM_EXITSIZEMOVE => {
+                if self.state.renderer.borrow_mut().set_live_resize(false) {
+                    self.state.force_render_pending.set(true);
+                    self.request_vsync_frame();
+                }
+                self.handle_size_move_loop_exit(handle)
+            }
+            WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
+            WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),

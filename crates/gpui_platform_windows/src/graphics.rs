@@ -105,6 +105,25 @@ impl GraphicsRenderer {
         }
     }
 
+    /// Keeps the renderer's buffers larger than the window while the user drags its edge.
+    /// Returns whether the window needs a frame to go back to buffers of its size.
+    pub(crate) fn set_live_resize(&mut self, _is_live_resize: bool) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.set_live_resize(_is_live_resize),
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
+
+    #[cfg(all(test, feature = "d3d11", feature = "test-support"))]
+    pub(crate) fn target_size(&self) -> Option<Size<DevicePixels>> {
+        match self {
+            Self::D3D11(renderer) => renderer.target_size(),
+            Self::Unrendered => None,
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         _scene: &Scene,

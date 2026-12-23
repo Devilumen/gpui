@@ -4784,6 +4784,62 @@ pub(crate) mod tests {
         .map(|(rendered, client)| assert_eq!(rendered, client))
     }
 
+    #[cfg(all(feature = "d3d11", feature = "test-support"))]
+    #[test]
+    fn dragging_an_edge_keeps_the_render_target_until_the_drag_ends() -> anyhow::Result<()> {
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos, WM_ENTERSIZEMOVE,
+            WM_EXITSIZEMOVE,
+        };
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let window = platform.window_for_test(hwnd).unwrap();
+                window.show_initially();
+                let target_size = || window.state.renderer.borrow().target_size().unwrap();
+                // SAFETY: The test owns this live HWND.
+                let send = |message| unsafe { SendMessageW(hwnd, message, None, None) };
+                let resize = |width, height| {
+                    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+                    // SAFETY: The test owns this live HWND.
+                    unsafe { SetWindowPos(hwnd, None, 0, 0, width, height, flags) }?;
+                    anyhow::Ok(window.state.client_size.get())
+                };
+
+                let client = resize(500, 400)?;
+                anyhow::ensure!(target_size() == client);
+                send(WM_ENTERSIZEMOVE);
+                resize(540, 440)?;
+                let target = target_size();
+                for step in 0..8 {
+                    let client = resize(560 + step, 450 + step)?;
+                    anyhow::ensure!(target_size() == target && target != client);
+                }
+                window.state.force_render_pending.set(false);
+                send(WM_EXITSIZEMOVE);
+                anyhow::ensure!(window.state.force_render_pending.get());
+                let client = window.state.client_size.get();
+                let image = cx.update(|window, _| window.render_to_image())??;
+                anyhow::ensure!(image.size() == client && target_size() == client);
+
+                // Moving a window by its title bar needs no other buffers and no extra frame.
+                window.state.force_render_pending.set(false);
+                send(WM_ENTERSIZEMOVE);
+                send(WM_EXITSIZEMOVE);
+                anyhow::ensure!(!window.state.force_render_pending.get());
+                let client = resize(530, 430)?;
+                anyhow::ensure!(target_size() == client);
+                Ok(())
+            },
+        )?
+    }
+
     #[test]
     fn maximize_keeps_the_windowed_frame_when_the_hwnd_dpi_differs() -> anyhow::Result<()> {
         use gpui::WindowBounds;
