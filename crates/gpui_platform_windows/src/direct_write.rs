@@ -1,9 +1,10 @@
 use std::{
     borrow::Cow,
+    cell::RefCell,
     ffi::{c_uint, c_void},
     hash::{Hash, Hasher},
     mem::ManuallyDrop,
-    ops::Deref,
+    ops::{Deref, Range},
     ptr, slice,
     sync::{Arc, OnceLock},
 };
@@ -87,6 +88,10 @@ struct FontInfo {
     fallback_families: Option<FontFallbacks>,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
+    /// Whether [`DirectWriteState::shape_plain_line`] can shape this font. A text layout has to
+    /// draw with `font_face` first: it looks the font up again by its family, weight and style,
+    /// and can find another face.
+    can_skip_layout: bool,
 }
 
 impl FontInfo {
@@ -115,6 +120,7 @@ struct DirectWriteComponents {
     factory: IDWriteFactory5,
     in_memory_loader: IDWriteInMemoryFontFileLoader,
     builder: IDWriteFontSetBuilder1,
+    text_analyzer: IDWriteTextAnalyzer1,
     text_renderer: TextRendererWrapper,
     system_ui_font_name: SharedString,
     system_subpixel_rendering: bool,
@@ -145,6 +151,7 @@ struct DirectWriteState {
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
+    shaping_scratch: ShapingScratch,
     index_converter: StringIndexConverter,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
@@ -158,6 +165,8 @@ impl DirectWriteTextSystem {
         let in_memory_loader = unsafe { factory.CreateInMemoryFontFileLoader()? };
         unsafe { factory.RegisterFontFileLoader(&in_memory_loader)? };
         let builder = unsafe { factory.CreateFontSetBuilder()? };
+        // SAFETY: `factory` is a live COM object.
+        let text_analyzer = unsafe { factory.CreateTextAnalyzer()?.cast()? };
         let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
         unsafe { GetUserDefaultLocaleName(&mut locale) };
         let locale = HSTRING::from_wide(&locale);
@@ -170,6 +179,7 @@ impl DirectWriteTextSystem {
             factory,
             in_memory_loader,
             builder,
+            text_analyzer,
             text_renderer,
             system_ui_font_name,
             system_subpixel_rendering,
@@ -204,6 +214,7 @@ impl DirectWriteTextSystem {
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
+                shaping_scratch: ShapingScratch::default(),
                 index_converter: StringIndexConverter::default(),
                 missing_glyph_sink: None,
             }),
@@ -443,6 +454,7 @@ impl DirectWriteState {
                 fallback_families: None,
                 fallbacks: None,
                 font_collection,
+                can_skip_layout: false,
             },
             key,
         ))
@@ -482,6 +494,7 @@ impl DirectWriteState {
                 fallback_families: None,
                 fallbacks: None,
                 font_collection,
+                can_skip_layout: false,
             },
             font_face_key,
         ))
@@ -750,6 +763,7 @@ impl DirectWriteState {
                     fallback_families,
                     fallbacks,
                     font_collection: collection.clone(),
+                    can_skip_layout: false,
                 };
                 Some(font_info)
             });
@@ -862,9 +876,23 @@ impl DirectWriteState {
         // A paragraph's base direction is that of its first strong character (UAX #9, rules P2
         // and P3). Callers pass one paragraph at a time.
         let right_to_left = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
+        self.layout_line_scratch.clear();
+        self.layout_line_scratch.extend(text.encode_utf16());
+        self.index_converter.reset(text);
+        let (ascent, descent) = self.ascent_and_descent(font_size, font_runs);
+        if let Some((width, runs)) =
+            self.shape_plain_line(components, text, font_size, font_runs)?
+        {
+            return Ok(LineLayout {
+                font_size,
+                width,
+                ascent,
+                descent,
+                runs,
+                len: text.len(),
+            });
+        }
         unsafe {
-            self.layout_line_scratch.clear();
-            self.layout_line_scratch.extend(text.encode_utf16());
             let text_wide = &*self.layout_line_scratch;
 
             // A text layout has one fallback for all of its text.
@@ -938,26 +966,6 @@ impl DirectWriteState {
                 layout
             };
 
-            // Take the line's ascent and descent from the requested fonts only. DirectWrite's line
-            // metrics also cover fallback fonts, so typing a character drawn with a taller
-            // fallback font would move the whole line's baseline. DirectWrite puts a font's line
-            // gap above the baseline, so the ascent includes it here too.
-            let metric_runs = if shared_font {
-                &font_runs[..1]
-            } else {
-                font_runs
-            };
-            let (ascent, descent) =
-                metric_runs
-                    .iter()
-                    .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
-                        let metrics = self.font_metrics(run.font_id);
-                        let scale = font_size / metrics.units_per_em as f32;
-                        (
-                            ascent.max(scale * (metrics.ascent + metrics.line_gap)),
-                            descent.max(scale * -metrics.descent),
-                        )
-                    });
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
                 if run.len == 0 {
@@ -1000,7 +1008,6 @@ impl DirectWriteState {
                 self.set_fallback_fonts(components, &text_layout, text, font_runs)?;
             }
 
-            self.index_converter.reset(text);
             let (mut width, mut runs) =
                 self.draw_text_layout(components, &text_layout, right_to_left, &requested_fonts)?;
             if text.contains(starts_or_requests_emoji)
@@ -1030,6 +1037,240 @@ impl DirectWriteState {
                 len: text.len(),
             })
         }
+    }
+
+    /// Takes a line's ascent and descent from the requested fonts only. DirectWrite's line
+    /// metrics also cover fallback fonts, so typing a character drawn with a taller fallback font
+    /// would move the whole line's baseline. DirectWrite puts a font's line gap above the
+    /// baseline, so the ascent includes it here too.
+    fn ascent_and_descent(&self, font_size: Pixels, font_runs: &[FontRun]) -> (Pixels, Pixels) {
+        let mut previous = None;
+        font_runs
+            .iter()
+            .filter(|run| previous.replace(run.font_id) != Some(run.font_id))
+            .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
+                let metrics = self.font_metrics(run.font_id);
+                let scale = font_size / metrics.units_per_em as f32;
+                (
+                    ascent.max(scale * (metrics.ascent + metrics.line_gap)),
+                    descent.max(scale * -metrics.descent),
+                )
+            })
+    }
+
+    /// Returns the width and the glyphs of the line in `layout_line_scratch`, shaped without a text
+    /// layout. Most of a layout's time goes to choosing fonts and finding line breaks, and a line
+    /// in one direction whose fonts have all of its characters needs neither.
+    ///
+    /// Returns `None` if the line may need a layout.
+    fn shape_plain_line(
+        &mut self,
+        components: &DirectWriteComponents,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+    ) -> Result<Option<(Pixels, Vec<ShapedRun>)>> {
+        // Text layouts cut long runs into pieces on their own.
+        const MAX_LEN: usize = 8 * 1024;
+        let is_plain = text.len() <= MAX_LEN
+            && font_runs.iter().map(|run| run.len).sum::<usize>() == text.len()
+            && font_runs
+                .iter()
+                .all(|run| run.len != 0 && self.fonts[run.font_id.0].can_skip_layout)
+            && text.chars().all(is_plain_character);
+        if !is_plain {
+            return Ok(None);
+        }
+
+        let mut scripts = analyze_scripts(components, &self.layout_line_scratch)?.into_iter();
+        let mut script = scripts.next();
+        // Like a text layout, put the spaces at the line's end in a run of their own. Glyph
+        // positions are sums, so that keeps them equal to the last bit.
+        let trailing_spaces = self
+            .layout_line_scratch
+            .iter()
+            .rposition(|&unit| !matches!(unit, 0x20 | 0xa0))
+            .map_or(0, |last| last + 1);
+        let mut runs = Vec::new();
+        let mut width = 0.0;
+        let mut start = 0;
+        let mut utf8_start = 0;
+        for (run_ix, font_run) in font_runs.iter().enumerate() {
+            let font_id = font_run.font_id;
+            let run_text = &text[utf8_start..utf8_start + font_run.len];
+            utf8_start += font_run.len;
+            // Plain characters take one UTF-16 unit each.
+            let run_end = start + run_text.chars().count();
+            // The size a text layout has to give the run to keep ligatures within it.
+            let em_size = if run_ix % 2 == 0 {
+                font_size.as_f32()
+            } else {
+                font_size.as_f32().next_up()
+            };
+            while start < run_end {
+                let Some((script_end, analysis)) = script else {
+                    return Ok(None);
+                };
+                let end = run_end.min(script_end);
+                if !self.shape(components, font_id, em_size, start..end, &analysis)? {
+                    return Ok(None);
+                }
+                let split = if (start..end).contains(&trailing_spaces) {
+                    trailing_spaces
+                } else {
+                    start
+                };
+                let mut shaping = std::mem::take(&mut self.shaping_scratch);
+                let Some((text, spaces)) = shaping.split_at(split - start) else {
+                    return Ok(None);
+                };
+                for (text_start, run) in [(start, text), (split, spaces)] {
+                    if run.glyph_ids.is_empty() {
+                        continue;
+                    }
+                    let (glyphs, advance) =
+                        self.left_to_right_glyphs(font_id, text_start, width, &run);
+                    runs.push(ShapedRun { font_id, glyphs });
+                    width += advance;
+                }
+                self.shaping_scratch = shaping;
+                start = end;
+                if start == script_end {
+                    script = scripts.next();
+                }
+            }
+        }
+        Ok(Some((px(width), runs)))
+    }
+
+    /// Shapes `range` of `layout_line_scratch` into `shaping_scratch`. Returns `false` if the font
+    /// lacks a character or has more glyphs for the text than DirectWrite estimates.
+    fn shape(
+        &mut self,
+        components: &DirectWriteComponents,
+        font_id: FontId,
+        em_size: f32,
+        range: Range<usize>,
+        script: &DWRITE_SCRIPT_ANALYSIS,
+    ) -> Result<bool> {
+        let font = &self.fonts[font_id.0];
+        let text = &self.layout_line_scratch[range];
+        let text_len = text.len() as u32;
+        let shaping = &mut self.shaping_scratch;
+        // SAFETY: `font.features` is a live COM object.
+        let mut features = unsafe {
+            (0..font.features.GetFontFeatureCount())
+                .map(|ix| font.features.GetFontFeature(ix))
+                .collect::<windows::core::Result<SmallVec<[_; 8]>>>()?
+        };
+        if features.iter().all(|feature| {
+            let tag = feature.nameTag.0.to_le_bytes();
+            DEFAULT_FEATURES
+                .iter()
+                .any(|default| default.to_bytes() == tag)
+        }) && shaping.fill_simple(&components.text_analyzer, &font.font_face, em_size, text)?
+        {
+            return Ok(true);
+        }
+
+        // The size that DirectWrite recommends.
+        shaping.reset(text.len(), 3 * text.len() / 2 + 16);
+        let features = DWRITE_TYPOGRAPHIC_FEATURES {
+            features: features.as_mut_ptr(),
+            featureCount: features.len() as u32,
+        };
+        let feature_ranges = [&raw const features];
+        let mut glyph_count = 0;
+        // SAFETY: The text, the features and the buffers outlive the calls. The buffers have the
+        // sizes that the calls are told, and `GetGlyphs` filled them for `GetGlyphPlacements`.
+        unsafe {
+            let shaped = components.text_analyzer.GetGlyphs(
+                PCWSTR(text.as_ptr()),
+                text_len,
+                &font.font_face,
+                false,
+                false,
+                script,
+                &components.locale,
+                None,
+                Some(feature_ranges.as_ptr()),
+                Some(&raw const text_len),
+                1,
+                shaping.glyph_ids.len() as u32,
+                shaping.cluster_map.as_mut_ptr(),
+                shaping.text_properties.as_mut_ptr(),
+                shaping.glyph_ids.as_mut_ptr(),
+                shaping.glyph_properties.as_mut_ptr(),
+                &mut glyph_count,
+            );
+            if shaped.is_err() {
+                return Ok(false);
+            }
+            shaping.set_glyph_count(glyph_count as usize);
+            if shaping.glyph_ids.contains(&0) {
+                return Ok(false);
+            }
+            components.text_analyzer.GetGlyphPlacements(
+                PCWSTR(text.as_ptr()),
+                shaping.cluster_map.as_ptr(),
+                shaping.text_properties.as_mut_ptr(),
+                text_len,
+                shaping.glyph_ids.as_ptr(),
+                shaping.glyph_properties.as_ptr(),
+                glyph_count,
+                &font.font_face,
+                em_size,
+                false,
+                false,
+                script,
+                &components.locale,
+                Some(feature_ranges.as_ptr()),
+                Some(&raw const text_len),
+                1,
+                shaping.glyph_advances.as_mut_ptr(),
+                shaping.glyph_offsets.as_mut_ptr(),
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Returns the glyphs of a left-to-right run that starts at `left`, and the run's width.
+    /// `text_start` is the UTF-16 offset of the run in the line.
+    fn left_to_right_glyphs(
+        &mut self,
+        font_id: FontId,
+        text_start: usize,
+        left: f32,
+        run: &GlyphRun,
+    ) -> (ShapedGlyphs, f32) {
+        let face_info = &self.fonts[font_id.0].face_info;
+        let utf16_starts = glyph_utf16_start_indices(
+            run.cluster_map,
+            run.glyph_ids.len(),
+            &mut self.glyph_utf16_starts_scratch,
+        );
+        let mut width = 0.0;
+        let glyphs = run
+            .glyph_ids
+            .iter()
+            .zip(run.glyph_advances)
+            .zip(run.glyph_offsets)
+            .zip(utf16_starts)
+            .map(|(((&glyph_id, &advance), offset), utf16_start)| {
+                let id = GlyphId(u32::from(glyph_id));
+                let utf16_ix = text_start + utf16_start;
+                let x = left + width + offset.advanceOffset;
+                width += advance;
+                ShapedGlyph {
+                    id,
+                    position: point(px(x), px(-offset.ascenderOffset)),
+                    index: self.index_converter.utf8_ix_for_utf16_ix(utf16_ix),
+                    is_emoji: face_info.is_color_glyph(id)
+                        && !requests_text_presentation(&self.layout_line_scratch, utf16_ix),
+                }
+            })
+            .collect();
+        (glyphs, width)
     }
 
     /// Sets the fonts of the characters that the fonts of `font_runs` lack, each from the
@@ -1927,11 +2168,18 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         let source = context
             .requested_fonts
             .partition_point(|(end, _)| *end <= desc.textPosition);
-        let font_id = context
+        let requested_font = context
             .requested_fonts
             .get(source)
             .map(|&(_, id)| id)
-            .filter(|id| context.text_system.fonts[id.0].font_face == *font_face)
+            .filter(|id| context.text_system.fonts[id.0].font_face == *font_face);
+        if let Some(id) = requested_font {
+            // Text layouts treat the characters of symbol fonts as symbols, even spaces.
+            // SAFETY: `font_face` is a live COM object.
+            context.text_system.fonts[id.0].can_skip_layout =
+                !unsafe { font_face.IsSymbolFont() }.as_bool();
+        }
+        let font_id = requested_font
             .or_else(|| {
                 context
                     .text_system
@@ -1989,7 +2237,6 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 context.push_run(run_left, ShapedRun { font_id, glyphs });
             }
         } else {
-            let face_info = &context.text_system.fonts[font_id.0].face_info;
             let glyph_ids = unsafe {
                 slice_from_nullable(
                     glyphrun.glyphIndices,
@@ -2019,60 +2266,66 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 )?
             };
 
-            let glyph_utf16_starts = glyph_utf16_start_indices(
-                cluster_map,
-                glyph_count,
-                &mut context.text_system.glyph_utf16_starts_scratch,
-            );
+            let text_start = desc.textPosition as usize;
             // At odd bidi levels the glyphs extend leftwards from the baseline origin.
-            let is_rtl = glyphrun.bidiLevel % 2 == 1;
-            // DirectWrite then puts each glyph's right edge at the pen, so a glyph starts its own
-            // advance to the left. Kerning and marks only change how far the pen moves on.
-            let design_advances = if is_rtl {
-                design_advances(font_face, glyph_ids, glyphrun.fontEmSize)?
-            } else {
-                Vec::new()
-            };
-            let mut advance = 0.0;
-            let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
-                let id = GlyphId(*glyph_id as u32);
-                let utf16_idx = desc.textPosition as usize + glyph_utf16_starts[glyph_idx];
-                let is_emoji = face_info.is_color_glyph(id)
-                    && !requests_text_presentation(
-                        &context.text_system.layout_line_scratch,
-                        utf16_idx,
-                    );
-                let glyph_advance = glyph_advances[glyph_idx];
-                let offset = glyph_offsets[glyph_idx];
-                let x = if is_rtl {
-                    baselineoriginx - advance - design_advances[glyph_idx] - offset.advanceOffset
-                } else {
-                    baselineoriginx + advance + offset.advanceOffset
-                };
-                advance += glyph_advance;
-                ShapedGlyph {
-                    id,
-                    position: point(px(x), px(-offset.ascenderOffset)),
-                    index: context
-                        .text_system
-                        .index_converter
-                        .utf8_ix_for_utf16_ix(utf16_idx),
-                    is_emoji,
-                }
-            });
-            let glyphs = if is_rtl {
+            let (left, right, glyphs) = if glyphrun.bidiLevel % 2 == 1 {
+                let face_info = &context.text_system.fonts[font_id.0].face_info;
+                let glyph_utf16_starts = glyph_utf16_start_indices(
+                    cluster_map,
+                    glyph_count,
+                    &mut context.text_system.glyph_utf16_starts_scratch,
+                );
+                // DirectWrite then puts each glyph's right edge at the pen, so a glyph starts its own
+                // advance to the left. Kerning and marks only change how far the pen moves on.
+                let design_advances = design_advances(font_face, glyph_ids, glyphrun.fontEmSize)?;
+                let mut advance = 0.0;
+                let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
+                    let id = GlyphId(*glyph_id as u32);
+                    let utf16_idx = text_start + glyph_utf16_starts[glyph_idx];
+                    let is_emoji = face_info.is_color_glyph(id)
+                        && !requests_text_presentation(
+                            &context.text_system.layout_line_scratch,
+                            utf16_idx,
+                        );
+                    let offset = glyph_offsets[glyph_idx];
+                    let x = baselineoriginx
+                        - advance
+                        - design_advances[glyph_idx]
+                        - offset.advanceOffset;
+                    advance += glyph_advances[glyph_idx];
+                    ShapedGlyph {
+                        id,
+                        position: point(px(x), px(-offset.ascenderOffset)),
+                        index: context
+                            .text_system
+                            .index_converter
+                            .utf8_ix_for_utf16_ix(utf16_idx),
+                        is_emoji,
+                    }
+                });
                 // Reversed, the glyphs go from left to right. A letter still comes before its marks,
                 // because GPUI takes the edge of a cluster from its first glyph.
                 let mut glyphs: Vec<_> = glyphs.collect();
                 reorder_rtl_glyphs(&mut glyphs, glyph_advances);
-                ShapedGlyphs::from_vec(glyphs)
+                (
+                    baselineoriginx - advance,
+                    baselineoriginx,
+                    ShapedGlyphs::from_vec(glyphs),
+                )
             } else {
-                glyphs.collect()
-            };
-            let (left, right) = if is_rtl {
-                (baselineoriginx - advance, baselineoriginx)
-            } else {
-                (baselineoriginx, baselineoriginx + advance)
+                let run = GlyphRun {
+                    glyph_ids,
+                    glyph_advances,
+                    glyph_offsets,
+                    cluster_map,
+                };
+                let (glyphs, advance) = context.text_system.left_to_right_glyphs(
+                    font_id,
+                    text_start,
+                    baselineoriginx,
+                    &run,
+                );
+                (baselineoriginx, baselineoriginx + advance, glyphs)
             };
             context.width = context.width.max(right);
             context.push_run(left, ShapedRun { font_id, glyphs });
@@ -2803,6 +3056,212 @@ impl Drop for FontTable<'_> {
 
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
+/// The glyphs that DirectWrite shaped from a run of text.
+struct GlyphRun<'a> {
+    glyph_ids: &'a [u16],
+    glyph_advances: &'a [f32],
+    glyph_offsets: &'a [DWRITE_GLYPH_OFFSET],
+    /// The first glyph of each UTF-16 unit's cluster.
+    cluster_map: &'a [u16],
+}
+
+/// What `IDWriteTextAnalyzer` writes when it shapes a run.
+#[derive(Default)]
+struct ShapingScratch {
+    cluster_map: Vec<u16>,
+    text_properties: Vec<DWRITE_SHAPING_TEXT_PROPERTIES>,
+    glyph_ids: Vec<u16>,
+    glyph_properties: Vec<DWRITE_SHAPING_GLYPH_PROPERTIES>,
+    glyph_advances: Vec<f32>,
+    glyph_offsets: Vec<DWRITE_GLYPH_OFFSET>,
+}
+
+impl ShapingScratch {
+    fn reset(&mut self, text_len: usize, max_glyph_count: usize) {
+        self.cluster_map.resize(text_len, 0);
+        self.text_properties.resize(text_len, Default::default());
+        self.set_glyph_count(max_glyph_count);
+    }
+
+    fn set_glyph_count(&mut self, count: usize) {
+        self.glyph_ids.resize(count, 0);
+        self.glyph_properties.resize(count, Default::default());
+        self.glyph_advances.resize(count, 0.0);
+        self.glyph_offsets.resize(count, Default::default());
+    }
+
+    /// Shapes `text` if the font has a glyph for each of its characters and no features that change
+    /// or move them. DirectWrite tells that much faster than it shapes text.
+    fn fill_simple(
+        &mut self,
+        text_analyzer: &IDWriteTextAnalyzer1,
+        font_face: &IDWriteFontFace3,
+        em_size: f32,
+        text: &[u16],
+    ) -> Result<bool> {
+        if !text.iter().all(|&unit| can_be_simple(unit)) {
+            return Ok(false);
+        }
+        self.reset(text.len(), text.len());
+        let mut is_simple = BOOL::default();
+        let mut simple_len = 0;
+        // SAFETY: `text` and `glyph_ids` have the same length and outlive the call.
+        unsafe {
+            text_analyzer.GetTextComplexity(
+                PCWSTR(text.as_ptr()),
+                text.len() as u32,
+                font_face,
+                &mut is_simple,
+                &mut simple_len,
+                Some(self.glyph_ids.as_mut_ptr()),
+            )?;
+        }
+        if !is_simple.as_bool() || simple_len as usize != text.len() {
+            return Ok(false);
+        }
+        self.glyph_advances = design_advances(font_face, &self.glyph_ids, em_size)?;
+        self.glyph_offsets.fill(DWRITE_GLYPH_OFFSET::default());
+        for (glyph_ix, cluster) in (0..).zip(&mut self.cluster_map) {
+            *cluster = glyph_ix;
+        }
+        Ok(true)
+    }
+
+    /// Splits the shaped run before the UTF-16 offset `text_ix`. Returns `None` if a cluster
+    /// spans it.
+    fn split_at(&mut self, text_ix: usize) -> Option<(GlyphRun<'_>, GlyphRun<'_>)> {
+        let first_glyph = self.cluster_map.get(text_ix).copied().unwrap_or_default();
+        let (cluster_map, cluster_map_after) = self.cluster_map.split_at_mut(text_ix);
+        if cluster_map.last() == Some(&first_glyph) {
+            return None;
+        }
+        for glyph_ix in &mut *cluster_map_after {
+            *glyph_ix -= first_glyph;
+        }
+        let glyph_ix = usize::from(first_glyph);
+        Some((
+            GlyphRun {
+                glyph_ids: &self.glyph_ids[..glyph_ix],
+                glyph_advances: &self.glyph_advances[..glyph_ix],
+                glyph_offsets: &self.glyph_offsets[..glyph_ix],
+                cluster_map,
+            },
+            GlyphRun {
+                glyph_ids: &self.glyph_ids[glyph_ix..],
+                glyph_advances: &self.glyph_advances[glyph_ix..],
+                glyph_offsets: &self.glyph_offsets[glyph_ix..],
+                cluster_map: cluster_map_after,
+            },
+        ))
+    }
+}
+
+type ScriptRuns = SmallVec<[(usize, DWRITE_SCRIPT_ANALYSIS); 4]>;
+
+/// Collects the end and the script of each run that DirectWrite finds.
+#[implement(IDWriteTextAnalysisSink)]
+#[derive(Default)]
+struct ScriptSink(RefCell<ScriptRuns>);
+
+#[allow(non_snake_case)]
+impl IDWriteTextAnalysisSink_Impl for ScriptSink_Impl {
+    fn SetScriptAnalysis(
+        &self,
+        position: u32,
+        length: u32,
+        analysis: *const DWRITE_SCRIPT_ANALYSIS,
+    ) -> windows::core::Result<()> {
+        // SAFETY: DirectWrite passes a pointer to a live value.
+        let analysis = unsafe { *analysis };
+        self.0
+            .borrow_mut()
+            .push(((position + length) as usize, analysis));
+        Ok(())
+    }
+
+    fn SetLineBreakpoints(
+        &self,
+        _position: u32,
+        _length: u32,
+        _breakpoints: *const DWRITE_LINE_BREAKPOINT,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn SetBidiLevel(
+        &self,
+        _position: u32,
+        _length: u32,
+        _explicit_level: u8,
+        _resolved_level: u8,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn SetNumberSubstitution(
+        &self,
+        _position: u32,
+        _length: u32,
+        _substitution: windows::core::Ref<IDWriteNumberSubstitution>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Splits `text` into runs of one script.
+fn analyze_scripts(components: &DirectWriteComponents, text: &[u16]) -> Result<ScriptRuns> {
+    let source: IDWriteTextAnalysisSource = FallbackAnalysisSource {
+        text: SmallVec::from_slice(text),
+        locale: components.locale.clone(),
+    }
+    .into();
+    let sink = ComObject::new(ScriptSink::default());
+    // SAFETY: Both COM objects are live and cover the whole text.
+    unsafe {
+        components.text_analyzer.AnalyzeScript(
+            &source,
+            0,
+            text.len() as u32,
+            &sink.to_interface::<IDWriteTextAnalysisSink>(),
+        )?;
+    }
+    Ok(sink.0.take())
+}
+
+/// Whether text of such characters goes from left to right and has neither marks that combine
+/// with other characters, nor emoji, nor characters that are only there for the layout, like tabs
+/// and soft hyphens.
+fn is_plain_character(character: char) -> bool {
+    matches!(character,
+        ' '..='~'
+        | '\u{a0}'..='\u{ac}'
+        | '\u{af}'..='\u{2ff}'
+        | '\u{370}'..='\u{482}'
+        | '\u{48a}'..='\u{52f}'
+        | '\u{1e00}'..='\u{1fff}'
+        | '\u{2010}'..='\u{2027}'
+        | '\u{2030}'..='\u{205e}'
+        | '\u{20a0}'..='\u{20cf}'
+        | '\u{2100}'..='\u{214f}'
+    ) && (character.is_ascii() || !character.is_emoji_char())
+}
+
+/// Whether `IDWriteTextAnalyzer1::GetTextComplexity` can be trusted with a UTF-16 unit. Some fonts
+/// draw other characters, mostly accents, quotes and rare letters, with other glyphs than the ones
+/// it returns.
+fn can_be_simple(unit: u16) -> bool {
+    matches!(unit,
+        0x20..=0x5f // ASCII without the grave accent
+        | 0x61..=0x7e
+        | 0xa0 | 0xab | 0xbb // No-break space and guillemets
+        | 0xc0..=0x17f // Latin letters
+        | 0x386..=0x3ce // Greek letters
+        | 0x400..=0x481 // Cyrillic letters
+        | 0x48a..=0x52f
+        | 0x2013 | 0x2014 | 0x2026 // Dashes and the ellipsis
+    )
+}
+
 fn glyphless_layout(text: &str, font_size: Pixels) -> LineLayout {
     LineLayout {
         font_size,
@@ -3160,6 +3619,133 @@ mod tests {
                 .is_some_and(|glyph| glyph != GlyphId(0))
         );
         assert_eq!(system.fallback_font(base, character, &[fallback]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn plain_lines_are_shaped_as_a_text_layout_draws_them() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf")),
+        ])?;
+        let sans = gpui::font("IBM Plex Sans");
+        let ids = [
+            fonts.font_id(&sans)?,
+            fonts.font_id(&sans.clone().bold())?,
+            fonts.font_id(&gpui::font("Lilex"))?,
+            fonts.font_id(&Font {
+                features: gpui::FontFeatures::disable_ligatures(),
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["Arial".into()])),
+                ..sans
+            })?,
+        ];
+        let bits = |width: gpui::Pixels, runs: &[super::ShapedRun]| {
+            let runs = runs
+                .iter()
+                .map(|run| {
+                    let glyphs = run.glyphs.iter().map(|glyph| {
+                        let position = glyph.position.map(|offset| offset.as_f32().to_bits());
+                        (glyph.id, position, glyph.index, glyph.is_emoji)
+                    });
+                    (run.font_id, glyphs.collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>();
+            (width.as_f32().to_bits(), runs)
+        };
+        let feature = fonts.font_id(&Font {
+            features: gpui::FontFeatures::new([("ss01".parse()?, 1)]),
+            ..gpui::font("GpuiTestFeatures")
+        })?;
+        let mut lines = vec![(
+            "kk",
+            vec![FontRun {
+                len: 2,
+                font_id: feature,
+            }],
+        )];
+        for text in [
+            "a",
+            " ",
+            "  AV To office, fi -> !=  ",
+            "Привет, office 12:30 \u{ab}да\u{bb} 100 %",
+            "Zażółć \u{20bd}5\u{a0}000 \u{2116} 7\u{2026} \u{a0} ",
+        ] {
+            let characters = text.char_indices().map(|(start, character)| FontRun {
+                len: character.len_utf8(),
+                font_id: ids[start % ids.len()],
+            });
+            lines.push((text, characters.collect()));
+            lines.extend(ids.map(|font_id| {
+                let len = text.len();
+                (text, vec![FontRun { len, font_id }])
+            }));
+        }
+        for (text, runs) in lines {
+            let mut state = fonts.state.write();
+            for run in &runs {
+                state.fonts[run.font_id.0].can_skip_layout = false;
+            }
+            let layout = state.layout_line(&fonts.components, text, px(13.3), &runs)?;
+            let (width, shaped) = state
+                .shape_plain_line(&fonts.components, text, px(13.3), &runs)?
+                .with_context(|| format!("{text:?} was not shaped"))?;
+            assert_eq!(
+                bits(width, &shaped),
+                bits(layout.width, &layout.runs),
+                "{text:?} in {} runs",
+                runs.len(),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lines_that_need_a_text_layout_are_not_shaped_without_one() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+        ))])?;
+        let sans = fonts.font_id(&gpui::font("IBM Plex Sans"))?;
+        let symbols = fonts.font_id(&gpui::font("Wingdings"))?;
+        let can_shape = |text: &str, runs: &[FontRun]| -> Result<bool> {
+            fonts.layout_line(text, px(16.), runs);
+            let mut state = fonts.state.write();
+            Ok(state
+                .shape_plain_line(&fonts.components, text, px(16.), runs)?
+                .is_some())
+        };
+        let run = |font_id, len| FontRun { font_id, len };
+        assert!(can_shape("a b", &[run(sans, 3)])?);
+        for text in [
+            "a\tb",
+            "a\u{ad}b",
+            "e\u{301}",
+            "\u{5d0} a",
+            "\u{1f600}",
+            "\u{203c}\u{fe0f}",
+            "\u{4e2d}",
+            // IBM Plex Sans has neither of these letters.
+            "a \u{3e2}",
+            "a \u{460}",
+        ] {
+            assert!(!can_shape(text, &[run(sans, text.len())])?, "{text:?}");
+        }
+        assert!(!can_shape(
+            "ab",
+            &[run(sans, 1), run(sans, 0), run(sans, 1)]
+        )?);
+        assert!(!can_shape("a b", &[run(symbols, 3)])?);
+        let long = "a b ".repeat(5_000);
+        assert!(!can_shape(&long, &[run(sans, long.len())])?);
         Ok(())
     }
 
