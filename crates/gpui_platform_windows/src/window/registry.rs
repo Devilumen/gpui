@@ -10,7 +10,7 @@ use std::{
 
 use gpui::{FrameRequestSource, PlatformDisplay, PlatformFrameSignal};
 use gpui_util::ResultExt;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -21,7 +21,9 @@ use windows::Win32::{
 
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
 use crate::vsync_worker::VsyncWorker;
-use crate::window::{WindowsWindowInner, is_cloaked, is_shown_and_not_minimized};
+use crate::window::{
+    WindowsWindowInner, cover::CoverLimit, is_cloaked, is_shown_and_not_minimized,
+};
 use crate::wrapper::SafeHwnd;
 
 /// Keeps UI and vsync entries in registration order. Only the UI thread
@@ -57,6 +59,7 @@ impl WindowRegistry {
             frame_signal: window.state.frame_signal.clone(),
             frame_requested: window.state.frame_requested.clone(),
             presentable: AtomicBool::new(false),
+            cover_limit: Mutex::default(),
             refresh_interval_nanos: AtomicU64::new(refresh_interval_nanos(
                 window.state.display.get().refresh_interval(),
             )),
@@ -166,6 +169,16 @@ impl WindowRegistry {
         Arc::downgrade(&self.vsync)
     }
 
+    /// Lets the window draw at once again. Returns whether it seemed to be covered.
+    pub(super) fn uncover(&self, hwnd: HWND) -> bool {
+        self.vsync
+            .windows
+            .read()
+            .iter()
+            .find(|window| window.handle.as_raw() == hwnd)
+            .is_some_and(|window| window.cover_limit.lock().uncover())
+    }
+
     pub(super) fn set_refresh_interval(&self, hwnd: HWND, interval: Option<Duration>) {
         if let Some(window) = self
             .vsync
@@ -208,6 +221,7 @@ struct VsyncWindow {
     frame_signal: Arc<PlatformFrameSignal>,
     frame_requested: Arc<AtomicBool>,
     presentable: AtomicBool,
+    cover_limit: Mutex<CoverLimit>,
     refresh_interval_nanos: AtomicU64,
 }
 
@@ -229,7 +243,8 @@ impl VsyncWindows {
     /// Invalidate each presentable window that requested a frame or just
     /// became presentable. Return whether any window needs the compositor
     /// clock: an invalidated window may request another frame, and a visible,
-    /// cloaked window can uncloak without a window message.
+    /// cloaked window can uncloak without a window message. The frame of a
+    /// covered window can wait. The worker then scans again soon.
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
@@ -254,7 +269,9 @@ impl VsyncWindows {
         if worker.is_stopped() {
             return false;
         }
+        let now = signal_at.unwrap_or_else(gpui_scheduler::Instant::now);
         let mut needs_vsync = false;
+        let mut frame_waits = false;
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
             let shown = is_shown_and_not_minimized(hwnd);
@@ -282,10 +299,17 @@ impl VsyncWindows {
             // Requests made while the window couldn't be presented are kept
             // until now. A window that just became presentable gets a frame
             // either way.
-            let requested = window.frame_requested.swap(false, Ordering::AcqRel);
-            if !requested && was_presentable {
-                continue;
+            if was_presentable {
+                if !window.frame_requested.load(Ordering::Acquire) {
+                    continue;
+                }
+                if window.cover_limit.lock().delays_frame(hwnd, now) {
+                    frame_waits = true;
+                    continue;
+                }
             }
+            window.frame_requested.store(false, Ordering::Release);
+            window.cover_limit.lock().frame_requested(now);
             needs_vsync = true;
             if let Some(signal_at) = signal_at {
                 window.frame_signal.record(signal_at, signal_source);
@@ -294,6 +318,7 @@ impl VsyncWindows {
                 window.frame_requested.store(true, Ordering::Release);
             }
         }
+        worker.set_frame_waits(frame_waits);
         needs_vsync
     }
 

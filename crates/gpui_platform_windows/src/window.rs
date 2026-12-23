@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub(crate) mod cover;
 mod direct_manipulation;
 mod events;
 mod registry;
@@ -575,7 +576,7 @@ impl WindowsWindowInner {
 
     /// Whether the window is being presented: shown and not minimized. Windows
     /// has no notification for a window fully covered by other windows, so
-    /// that case reports `Visible`.
+    /// that case reports `Visible`, but [`cover`] makes frames rare then.
     fn visibility(&self) -> WindowVisibility {
         if is_window_presentable(self.hwnd) {
             WindowVisibility::Visible
@@ -2967,6 +2968,76 @@ pub(crate) mod tests {
                 );
                 paint(hwnd)?;
                 anyhow::ensure!(!request_frames(&vsync, &worker) && !is_invalidated(hwnd));
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_covered_window_draws_rarely_until_it_is_seen_again() -> anyhow::Result<()> {
+        use super::cover::{COVER_CHECK_INTERVAL, is_opaque, tests::Cover};
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::{rc::Rc, time::Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WA_ACTIVE, WM_ACTIVATE};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                let start = Instant::now() + Duration::from_secs(10);
+                // Draws the window if a scan so many milliseconds after the start asks for that.
+                let draws_at = |milliseconds| {
+                    let at = start + Duration::from_millis(milliseconds);
+                    let active =
+                        vsync.request_frames(&worker, Some(at), FrameRequestSource::LocalSchedule);
+                    let invalidated = is_invalidated(hwnd);
+                    paint(hwnd)?;
+                    anyhow::ensure!(active == invalidated, "at {milliseconds} ms");
+                    anyhow::Ok(invalidated)
+                };
+
+                window.request_vsync_frame();
+                anyhow::ensure!(draws_at(0)? && !draws_at(10)?);
+                window.request_vsync_frame();
+                anyhow::ensure!(draws_at(20)?, "a window in view draws at once");
+
+                let cover = Cover::new(super::visible_frame_rect(hwnd)?)?;
+                window.request_vsync_frame();
+                anyhow::ensure!(!draws_at(300)? && !draws_at(1019)?, "covered");
+                anyhow::ensure!(worker.idle_check_interval() == COVER_CHECK_INTERVAL);
+                anyhow::ensure!(draws_at(1020)?, "a second after the last frame");
+                anyhow::ensure!(!draws_at(1300)?, "nothing is left to draw");
+                anyhow::ensure!(worker.idle_check_interval() > COVER_CHECK_INTERVAL);
+
+                window.request_vsync_frame();
+                anyhow::ensure!(!draws_at(1400)?, "covered again");
+                drop(cover);
+                anyhow::ensure!(!draws_at(1599)?, "the last look was too recent");
+                anyhow::ensure!(draws_at(1600)?, "the next look finds it uncovered");
+
+                let cover = Cover::new(super::visible_frame_rect(hwnd)?)?;
+                window.request_vsync_frame();
+                anyhow::ensure!(!draws_at(1900)?, "covered once more");
+                drop(cover);
+                let woken = worker.woken_by(|| {
+                    // SAFETY: The test owns this live HWND. The message carries no pointers.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_ACTIVATE,
+                            Some(super::WPARAM(WA_ACTIVE as usize)),
+                            None,
+                        );
+                    }
+                });
+                anyhow::ensure!(woken && draws_at(1901)?, "activating it doesn't wait");
+
+                anyhow::ensure!(!is_opaque(hwnd), "GPUI windows can be transparent");
                 Ok(())
             },
         )?

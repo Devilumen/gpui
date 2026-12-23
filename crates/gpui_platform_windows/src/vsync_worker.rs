@@ -6,12 +6,15 @@ use std::{
 use anyhow::Result;
 use parking_lot::{Condvar, Mutex, WaitTimeoutResult};
 
+use crate::window::cover::COVER_CHECK_INTERVAL;
+
 // Keep checking for device loss and missed native notifications while idle.
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(crate) struct VsyncWorker {
     stopped: AtomicBool,
+    frame_waits: AtomicBool,
     generation: Mutex<u64>,
     changed: Condvar,
 }
@@ -26,6 +29,19 @@ impl VsyncWorker {
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.wake();
+    }
+
+    /// Whether a covered window waits for a frame. It must soon get one once it is seen again.
+    pub(crate) fn set_frame_waits(&self, frame_waits: bool) {
+        self.frame_waits.store(frame_waits, Ordering::Relaxed);
+    }
+
+    pub(crate) fn idle_check_interval(&self) -> Duration {
+        if self.frame_waits.load(Ordering::Relaxed) {
+            COVER_CHECK_INTERVAL
+        } else {
+            IDLE_CHECK_INTERVAL
+        }
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -89,7 +105,7 @@ impl VsyncWorker {
             };
             active = needs_vsync;
             if !active {
-                self.wait_while_idle(generation, IDLE_CHECK_INTERVAL);
+                self.wait_while_idle(generation, self.idle_check_interval());
             }
         }
     }
