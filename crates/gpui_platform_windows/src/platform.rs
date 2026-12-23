@@ -10,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, anyhow};
@@ -64,6 +64,9 @@ use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowIn
 use crate::wrapper::SafeHwnd;
 use gpui::*;
 
+/// How long other messages can hold back a waiting paint.
+const MAX_PAINT_DELAY: Duration = Duration::from_millis(10);
+
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     /// Absent only for a platform created headless. These resources survive GPU detachment.
@@ -105,6 +108,8 @@ pub(crate) struct WindowsPlatformInner {
     shutting_down: Cell<bool>,
     closing_windows: RefCell<Vec<Task<()>>>,
     vsync_refresh_dirty: Arc<AtomicBool>,
+    paint_waiting_since: Cell<Option<Instant>>,
+    moved_since_paint: Cell<bool>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     foreground: ForegroundQueue,
@@ -320,6 +325,11 @@ impl WindowsPlatform {
     #[cfg(test)]
     pub(crate) fn window_for_test(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.windows.get(hwnd)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_next_message_for_test(&self, max_paint_delay: Duration) {
+        self.inner.dispatch_next_message(max_paint_delay);
     }
 
     #[cfg(test)]
@@ -599,7 +609,7 @@ impl Platform for WindowsPlatform {
         }
         on_finish_launching();
 
-        while self.inner.dispatch_next_message() {}
+        while self.inner.dispatch_next_message(MAX_PAINT_DELAY) {}
         self.inner.shutdown();
     }
 
@@ -1205,6 +1215,8 @@ impl WindowsPlatformInner {
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
             vsync_refresh_dirty: Arc::new(AtomicBool::new(false)),
+            paint_waiting_since: Cell::new(None),
+            moved_since_paint: Cell::new(false),
             foreground: ForegroundQueue::new(hwnd, context.validation_number),
             validation_number: context.validation_number,
         }))
@@ -1359,17 +1371,50 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    fn dispatch_next_message(&self) -> bool {
+    fn dispatch_next_message(&self, max_paint_delay: Duration) -> bool {
         let mut msg = MSG::default();
-        // SAFETY: msg is writable and belongs to the calling thread.
-        if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-            return false;
+        if !self.take_overdue_paint(&mut msg, max_paint_delay) {
+            // SAFETY: msg is writable and belongs to the calling thread.
+            if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                return false;
+            }
         }
         self.dispatch_message(&msg);
         true
     }
 
+    /// Windows hands out a paint only when no other message waits, so steady
+    /// input or foreground work would keep frames off the screen until it stops.
+    /// Takes a paint that has waited for `max_delay`. A mouse move that follows
+    /// another one lets it go right away: Windows merges the moves that arrive
+    /// during the paint, so they don't pile up.
+    fn take_overdue_paint(&self, msg: &mut MSG, max_delay: Duration) -> bool {
+        // SAFETY: This only reads the state of the calling thread's queue.
+        let is_waiting = unsafe { GetQueueStatus(QS_PAINT) } >> 16 != 0;
+        if !is_waiting {
+            self.paint_waiting_since.set(None);
+            return false;
+        }
+        let now = Instant::now();
+        let since = self.paint_waiting_since.get().unwrap_or(now);
+        self.paint_waiting_since.set(Some(since));
+
+        // SAFETY: PeekMessageW writes a message from this UI thread's queue.
+        let peek = |msg: &mut MSG, flags| unsafe { PeekMessageW(msg, None, 0, 0, flags).as_bool() };
+        let is_overdue = now.duration_since(since) >= max_delay
+            || (self.moved_since_paint.get()
+                && peek(msg, PM_NOREMOVE)
+                && is_mouse_move(msg.message));
+        is_overdue && peek(msg, PM_REMOVE | PM_QS_PAINT)
+    }
+
     fn dispatch_message(&self, msg: &MSG) {
+        if msg.message == WM_PAINT {
+            self.paint_waiting_since.set(None);
+            self.moved_since_paint.set(false);
+        } else if is_mouse_move(msg.message) {
+            self.moved_since_paint.set(true);
+        }
         if self.translate_accelerator(msg) {
             return;
         }
@@ -1396,7 +1441,7 @@ impl WindowsPlatformInner {
                 return;
             };
             while !task.is_ready() {
-                self.dispatch_next_message();
+                self.dispatch_next_message(MAX_PAINT_DELAY);
             }
         }
     }
@@ -1420,8 +1465,15 @@ impl WindowsPlatformInner {
         if peek(&mut msg, PM_QS_PAINT) {
             self.dispatch_message(&msg);
         }
+        let mut last_message = 0;
         while peek(&mut msg, PM_QS_INPUT) {
             self.dispatch_message(&msg);
+            // Windows merges waiting moves, so a second one in a row has only
+            // just arrived. A fast mouse could keep this loop going for good.
+            if is_mouse_move(msg.message) && is_mouse_move(last_message) {
+                break;
+            }
+            last_message = msg.message;
         }
     }
 
@@ -1782,6 +1834,10 @@ fn check_can_show_windows(environment: &GraphicalEnvironment) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn is_mouse_move(message: u32) -> bool {
+    matches!(message, WM_MOUSEMOVE | WM_NCMOUSEMOVE)
 }
 
 /// Whether this process's window station has a visible desktop. A service's, or an SSH login's,

@@ -3120,6 +3120,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn frames_take_turns_with_mouse_moves() -> anyhow::Result<()> {
+        use std::time::Duration;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEMOVE, WM_MOUSEWHEEL};
+
+        with_due_frames(|post, dispatch| {
+            post(WM_MOUSEMOVE);
+            let moves = dispatch(6, Duration::MAX);
+            post(WM_MOUSEWHEEL);
+            post(WM_MOUSEWHEEL);
+            let wheel = dispatch(5, Duration::MAX);
+            anyhow::ensure!(moves == "mfmfmf", "moves held back frames: {moves}");
+            anyhow::ensure!(wheel == "mwwfm", "a frame held back the wheel: {wheel}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn other_messages_hold_back_a_frame_only_until_it_is_overdue() -> anyhow::Result<()> {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL;
+
+        with_due_frames(|post, dispatch| {
+            for _ in 0..3 {
+                post(WM_MOUSEWHEEL);
+            }
+            let waiting = dispatch(1, Duration::MAX);
+            let waited = Instant::now();
+            let overdue = dispatch(1, Duration::ZERO);
+            let drawn = dispatch(1, waited.elapsed());
+            anyhow::ensure!(waiting == "w", "a frame did not wait: {waiting}");
+            anyhow::ensure!(overdue == "f", "an overdue frame was held back: {overdue}");
+            anyhow::ensure!(drawn == "w", "the next frame was overdue at once: {drawn}");
+            Ok(())
+        })
+    }
+
+    #[test]
     fn a_touchpad_interaction_requests_frames_until_it_ends() -> anyhow::Result<()> {
         use gpui::WindowBounds;
         use std::rc::Rc;
@@ -5756,6 +5793,91 @@ pub(crate) mod tests {
         }
         serve_vsync_until_idle(&vsync, worker, hwnd)?;
         Ok((handle, hwnd, vsync))
+    }
+
+    /// Runs `inspect` with a window whose next frame is due as soon as the last
+    /// one is drawn, and whose mouse moves again while each move is handled.
+    ///
+    /// `inspect` gets a function that posts a message to the window, and one that
+    /// dispatches messages with a maximum paint delay until it has seen a number
+    /// of moves (`m`), wheel steps (`w`) and frames (`f`).
+    fn with_due_frames(
+        inspect: impl FnOnce(
+            &dyn Fn(u32),
+            &dyn Fn(usize, std::time::Duration) -> String,
+        ) -> anyhow::Result<()>
+        + 'static,
+    ) -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput, WindowBounds};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            Graphics::Gdi::InvalidateRect,
+            UI::WindowsAndMessaging::{PostMessageW, WHEEL_DELTA, WM_MOUSEMOVE},
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, _) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let callbacks = &platform.window_for_test(hwnd).unwrap().state.callbacks;
+                let log = Rc::new(RefCell::new(String::new()));
+                let next_x = Cell::new(1);
+                let post = Rc::new(move |message| {
+                    // A move to the last position would not be reported.
+                    let x = next_x.replace(next_x.get() + 1);
+                    let wheel = WPARAM((WHEEL_DELTA as usize) << 16);
+                    // SAFETY: The message targets the live test window and carries only scalars.
+                    unsafe { PostMessageW(Some(hwnd), message, wheel, LPARAM(x)) }.unwrap();
+                });
+                let invalidate = move || {
+                    // SAFETY: The test owns this live HWND on the calling thread.
+                    unsafe { InvalidateRect(Some(hwnd), None, false) }.unwrap();
+                };
+
+                let input = callbacks.input.replace(Some(Box::new({
+                    let (log, post) = (log.clone(), post.clone());
+                    move |event| {
+                        match event {
+                            PlatformInput::MouseMove(_) => {
+                                log.borrow_mut().push('m');
+                                post(WM_MOUSEMOVE);
+                            }
+                            PlatformInput::Scroll(_) => log.borrow_mut().push('w'),
+                            _ => {}
+                        }
+                        DispatchEventResult {
+                            propagate: false,
+                            default_prevented: false,
+                        }
+                    }
+                })));
+                let request_frame = callbacks.request_frame.replace(Some(Box::new({
+                    let log = log.clone();
+                    move |_| {
+                        log.borrow_mut().push('f');
+                        invalidate();
+                    }
+                })));
+                invalidate();
+                let result = inspect(&*post, &|length, max_paint_delay| {
+                    for _ in 0..100 {
+                        if log.borrow().len() >= length {
+                            break;
+                        }
+                        platform.dispatch_next_message_for_test(max_paint_delay);
+                    }
+                    log.take()
+                });
+                callbacks.input.set(input);
+                callbacks.request_frame.set(request_frame);
+                result
+            },
+        )?
     }
 
     /// Paints and serves vsync until the window stops asking for frames.
