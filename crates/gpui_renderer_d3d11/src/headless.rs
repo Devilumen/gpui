@@ -920,6 +920,157 @@ mod tests {
         Ok(())
     }
 
+    /// Inserts a tiny image whose colors differ from texel to texel.
+    fn insert_gradient(renderer: &D3D11Renderer, key: &AtlasKey, alpha: u8) -> Result<AtlasTile> {
+        let texels = (0..12 * 16u32).flat_map(|i| {
+            let color = i.wrapping_mul(0x9e37_79b1).to_le_bytes();
+            [
+                color[0],
+                color[1],
+                color[2],
+                if i == 100 { alpha } else { 255 },
+            ]
+        });
+        let bytes = texels.collect::<Vec<_>>();
+        renderer
+            .sprite_atlas()
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((device_size(12, 16), bytes.as_slice().into())))
+            })?
+            .context("the atlas has no room for the image")
+    }
+
+    fn picture(tile: AtlasTile, bounds: Bounds<ScaledPixels>) -> gpui::PolychromeSprite {
+        gpui::PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        }
+    }
+
+    #[test]
+    fn copied_pictures_match_sampled_ones_between_other_primitives() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        if !renderer.supports_sparse_damage() {
+            return Ok(());
+        }
+        renderer.try_resize(device_size(400, 300))?;
+        let wallpaper = insert_gradient(&renderer, &image_key(1), 255)?;
+        let photo = insert_image(&renderer, &image_key(2), [40, 90, 200, 160])?;
+        let make_scene = |frame: usize| {
+            let step = (frame * 7 % 90) as f32;
+            let mut stretched = picture(wallpaper, scaled_bounds(37.0, -20.0, 351.0, 350.0));
+            stretched.content_mask.bounds = scaled_bounds(37.0, 0.0, 340.0, 289.0);
+            let gradient = gpui::linear_gradient(
+                90.0,
+                gpui::linear_color_stop(gpui::red(), 0.0),
+                gpui::linear_color_stop(gpui::blue(), 1.0),
+            );
+            let mut bubble = solid_quad(60.0, 30.0 + step, 180.0, 60.0, gpui::white());
+            bubble.corner_radii = Corners::all(14.0.into());
+            let mut shaded = solid_quad(90.0, 200.0, 120.0, 40.5, gpui::white());
+            shaded.background = gradient;
+            let small = |x, y| picture(photo, scaled_bounds(x, y, 16.0, 16.0));
+
+            let mut scene = Scene::default();
+            // Everything in a layer has the same order, so only its kind and position tell
+            // what's below the picture.
+            scene.push_layer();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 400.0, 300.0, gpui::white()));
+            scene.insert_primitive(solid_quad(0.0, 0.0, 60.0, 300.0, gpui::green()));
+            scene.insert_primitive(solid_quad(50.0, 50.0, 90.0, 80.0, gpui::red()));
+            scene.insert_primitive(small(30.0, 40.0 + step));
+            scene.insert_primitive(stretched);
+            scene.insert_primitive(small(370.0 - step, 280.0));
+            scene.insert_primitive(small(100.0, 22.0 + step));
+            scene.pop_layer();
+            scene.insert_primitive(bubble);
+            scene.insert_primitive(shaded);
+            scene.insert_primitive(small(230.0, 60.0 + step));
+            scene.insert_primitive(solid_quad(0.0, 0.0, 400.0, 24.0, gpui::black()));
+            scene.insert_primitive(solid_quad(
+                9.5,
+                90.0,
+                300.0,
+                step,
+                gpui::blue().opacity(0.3),
+            ));
+            scene.finish();
+            scene
+        };
+        for frame in 0..40 {
+            let (partial, full) = partial_and_full(&mut renderer, &make_scene(frame))?;
+            assert!(partial == full, "frame {frame} differs");
+            assert!(renderer.copies_picture() || frame < 20, "{frame}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_unchanged_opaque_pictures_are_copied() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        if !renderer.supports_sparse_damage() {
+            return Ok(());
+        }
+        renderer.try_resize(device_size(400, 300))?;
+        let key = image_key(1);
+        let tile = insert_gradient(&renderer, &key, 255)?;
+        let bounds = scaled_bounds(0.0, 0.0, 400.0, 300.0);
+        let opaque = picture(tile, bounds);
+        // The tint makes every frame redraw everything.
+        let make_scene = |sprite: gpui::PolychromeSprite, frame: usize| {
+            let tint = gpui::red().opacity(0.1 + 0.01 * (frame % 7) as f32);
+            scene(&[
+                solid_quad(0.0, 0.0, 400.0, 300.0, gpui::green()).into(),
+                sprite.into(),
+                solid_quad(0.0, 0.0, 400.0, 300.0, tint).into(),
+            ])
+        };
+        let draw = |renderer: &mut D3D11Renderer, sprite, frame| -> Result<bool> {
+            let (partial, full) = partial_and_full(renderer, &make_scene(sprite, frame))?;
+            assert!(partial == full, "frame {frame} differs");
+            Ok(renderer.copies_picture())
+        };
+
+        let mut rounded = opaque;
+        rounded.corner_radii = Corners::all(9.0.into());
+        let mut faded = opaque;
+        faded.opacity = 0.5;
+        let between_pixels = picture(tile, scaled_bounds(0.5, 0.0, 399.0, 300.0));
+        let small = picture(tile, scaled_bounds(0.0, 0.0, 200.0, 300.0));
+        for sprite in [rounded, faded, between_pixels, small] {
+            for frame in 0..4 {
+                assert!(!draw(&mut renderer, sprite, frame)?);
+            }
+        }
+
+        // The first frame shows the picture, and the second one proves that it stays.
+        let kept = (0..4).map(|frame| draw(&mut renderer, opaque, frame));
+        assert_eq!(kept.collect::<Result<Vec<_>>>()?, [false, true, true, true]);
+
+        // The tile now holds an image that lets the quad below show through.
+        renderer.sprite_atlas().remove(&key);
+        assert_eq!(insert_gradient(&renderer, &key, 90)?, tile);
+        for frame in 4..8 {
+            assert!(!draw(&mut renderer, opaque, frame)?);
+        }
+        for frame in 8..12 {
+            renderer.sprite_atlas().remove(&key);
+            assert_eq!(insert_gradient(&renderer, &key, 255)?, tile);
+            assert!(!draw(&mut renderer, opaque, frame)?);
+        }
+        assert!(draw(&mut renderer, opaque, 12)?);
+        renderer.try_resize(device_size(390, 300))?;
+        assert!(!draw(&mut renderer, opaque, 13)?);
+        Ok(())
+    }
+
     #[test]
     fn sprites_are_redrawn_when_their_atlas_tile_is_replaced() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?.renderer;

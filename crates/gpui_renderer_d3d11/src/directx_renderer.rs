@@ -32,13 +32,14 @@ use windows::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
                 D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
-                D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
-                D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
-                D3D11_FEATURE_D3D11_OPTIONS1, D3D11_FEATURE_DATA_D3D11_OPTIONS1, D3D11_FILL_SOLID,
+                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BOX,
+                D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL,
+                D3D11_COLOR_WRITE_ENABLE_ALPHA, D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER,
+                D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK,
+                D3D11_DEFAULT_STENCIL_WRITE_MASK, D3D11_DEPTH_STENCIL_DESC,
+                D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK, D3D11_DEPTH_WRITE_MASK_ALL,
+                D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FEATURE_D3D11_OPTIONS1,
+                D3D11_FEATURE_DATA_D3D11_OPTIONS1, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
                 D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
@@ -75,6 +76,7 @@ use crate::directx_devices::{
     DirectXDevices, max_texture_dimension, try_to_recover_from_device_lost,
 };
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::kept_picture::{KeptPicture, PictureCopy};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -139,6 +141,8 @@ pub struct D3D11Renderer {
     skip_draws: bool,
 
     damage: FrameDamage,
+
+    kept_picture: Option<KeptPicture>,
 
     /// What the swap chain last presented, unless the next frame has to be presented anyway.
     presented: Option<(WindowBackgroundAppearance, PaintedFrame)>,
@@ -441,6 +445,7 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
             damage: FrameDamage::default(),
+            kept_picture: None,
             presented: None,
         })
     }
@@ -490,11 +495,11 @@ impl D3D11Renderer {
         let count = scene.quads.len();
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], scale, None, None)?;
         self.upload_scene_buffers(scene)?;
         self.draw_opaque_quads(&scene.quads, true)?;
         let opaque = self.read_render_target(raw)?;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], scale, None, None)?;
         self.draw_quads(0, count)?;
         Ok((opaque, self.read_render_target(raw)?))
     }
@@ -508,15 +513,20 @@ impl D3D11Renderer {
         let count = scene.quads.len();
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], scale, None, None)?;
         self.upload_scene_buffers(scene)?;
-        self.clear_opaque_quads(&scene.quads, scale, None)?;
+        self.clear_opaque_quads(&scene.quads, scale, None, None)?;
         self.draw_quads(0, count)?;
         let cleared = self.read_render_target(raw)?;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], scale, None, None)?;
         self.draw_opaque_quads(&scene.quads, true)?;
         self.draw_quads(0, count)?;
         Ok((cleared, self.read_render_target(raw)?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copies_picture(&self) -> bool {
+        self.kept_picture.as_ref().is_some_and(KeptPicture::is_kept)
     }
 
     pub(crate) fn supports_sparse_damage(&self) -> bool {
@@ -530,6 +540,7 @@ impl D3D11Renderer {
         clear_color: &[f32; 4],
         depth_scale: f32,
         damage: Option<&Damage>,
+        picture: Option<&PictureCopy>,
     ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let devices = self.devices.as_ref().expect("devices missing");
@@ -566,7 +577,7 @@ impl D3D11Renderer {
                 is_bgr: is_bgr as u32,
                 depth_scale,
                 sparse_damage: regions.is_some() as u32,
-                _pad: 0,
+                quads_below_picture: picture.map_or(u32::MAX, |picture| picture.quads_below as u32),
             }],
         )?;
         let render_target_view = resources
@@ -734,6 +745,7 @@ impl D3D11Renderer {
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         self.damage.reset();
+        self.kept_picture = None;
         self.presented = None;
         Ok(())
     }
@@ -811,9 +823,10 @@ impl D3D11Renderer {
         clear_color: [f32; 4],
         buffer_count: usize,
     ) -> Result<()> {
+        let changes = self.atlas.take_changes();
         let damage = self.damage.advance(
             scene,
-            &self.atlas.take_changes(),
+            &changes,
             FrameTarget {
                 width: self.width,
                 height: self.height,
@@ -821,14 +834,82 @@ impl D3D11Renderer {
             },
             buffer_count,
         );
+        self.kept_picture = if self.supports_sparse_damage() {
+            KeptPicture::find(
+                self.kept_picture.take(),
+                scene,
+                &changes,
+                self.whole_target(),
+            )
+        } else {
+            None
+        };
         if damage.bounds.is_empty() {
             return Ok(());
         }
         let result = self.render_region(scene, clear_color, Some(&damage));
         if result.is_err() {
             self.damage.reset();
+            return result;
         }
-        result
+        let picture = self.kept_picture.as_mut();
+        if let Some((index, region)) = picture.and_then(|picture| picture.record(&damage)) {
+            let sprite = scene.polychrome_sprites[index];
+            let texture = self.picture_pixels(index, &sprite, region).log_err();
+            if let Some(picture) = &mut self.kept_picture {
+                picture.keep(texture.flatten());
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws one opaque sprite of the uploaded scene into a texture as large as `region`.
+    fn picture_pixels(
+        &mut self,
+        index: usize,
+        sprite: &PolychromeSprite,
+        region: DamageRegion,
+    ) -> Result<Option<ID3D11Texture2D>> {
+        if !self.atlas.is_opaque(&sprite.tile)? {
+            return Ok(None);
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let (width, height) = (region.right - region.left, region.bottom - region.top);
+        let (texture, view) =
+            create_render_target_and_its_view(None, &devices.device, width as u32, height as u32)?;
+        // The viewport puts the pixels of the region where the texture is.
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: -region.left as f32,
+            TopLeftY: -region.top as f32,
+            ..resources.viewport
+        };
+        let scissor = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        // SAFETY: the view belongs to the context's device, and the slices outlive the calls.
+        // `pre_draw` binds the target of the next frame.
+        unsafe {
+            let context = &devices.device_context;
+            context.ClearRenderTargetView(view.as_ref().context("missing view")?, &[0.0; 4]);
+            context.OMSetRenderTargets(Some(slice::from_ref(&view)), None);
+            context.RSSetScissorRects(Some(slice::from_ref(&scissor)));
+            context.RSSetViewports(Some(slice::from_ref(&viewport)));
+        }
+        self.draw_polychrome_sprites(sprite.tile.texture_id, index, 1)?;
+        Ok(Some(texture))
+    }
+
+    fn whole_target(&self) -> DamageRegion {
+        DamageRegion {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        }
     }
 
     /// Clear the damaged regions of the render target, or all of it, to `clear_color` and encode
@@ -839,9 +920,15 @@ impl D3D11Renderer {
         clear_color: [f32; 4],
         damage: Option<&Damage>,
     ) -> Result<()> {
-        let depth_scale = quad_depth_scale(scene.quads.len());
+        let picture = self
+            .kept_picture
+            .as_ref()
+            .zip(damage)
+            .and_then(|(picture, damage)| picture.copy(scene, damage));
+        let picture = picture.as_ref();
+        let depth_scale = quad_depth_scale(scene.quads.len() + usize::from(picture.is_some()));
         self.use_depth_format(scene_depth_format(depth_scale))?;
-        self.pre_draw(&clear_color, depth_scale, damage)?;
+        self.pre_draw(&clear_color, depth_scale, damage, picture)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -850,7 +937,7 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if !scene.quads.is_empty() || picture.is_some() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
@@ -858,12 +945,13 @@ impl D3D11Renderer {
                 )
             });
             if self.supports_sparse_damage() {
-                self.clear_opaque_quads(&scene.quads, depth_scale, damage)?;
+                self.clear_opaque_quads(&scene.quads, depth_scale, damage, picture)?;
             } else {
                 self.draw_opaque_quads(&scene.quads, true)?;
             }
         }
 
+        // Counts the copied picture too, which has a depth of its own.
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
@@ -902,7 +990,21 @@ impl D3D11Renderer {
                     self.draw_subpixel_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    let copied = picture
+                        .map(|picture| picture.index)
+                        .filter(|index| range.contains(index));
+                    if let Some(index) = copied {
+                        self.draw_polychrome_sprites(
+                            texture_id,
+                            range.start,
+                            index - range.start,
+                        )?;
+                        quad_cursor += 1;
+                        let depth = quad_depth(quad_cursor, depth_scale);
+                        self.set_viewport_depth_range(depth, depth)?;
+                    }
+                    let start = copied.map_or(range.start, |index| index + 1);
+                    self.draw_polychrome_sprites(texture_id, start, range.end - start)
                 }
                 // Custom passes have no D3D11 renderer yet.
                 PrimitiveBatch::Customs(_) => Ok(()),
@@ -1036,11 +1138,13 @@ impl D3D11Renderer {
 
     /// Has the same result as [`draw_opaque_quads`](Self::draw_opaque_quads), but clears the
     /// color and depth of solid quads instead of drawing them, which is much cheaper on WARP.
+    /// Copies the pixels of `picture` between the quads below and above it.
     fn clear_opaque_quads(
         &self,
         quads: &[Quad],
         depth_scale: f32,
         damage: Option<&Damage>,
+        picture: Option<&PictureCopy>,
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
@@ -1048,6 +1152,10 @@ impl D3D11Renderer {
             .device_context1
             .as_ref()
             .context("clearing rectangles takes Direct3D 11.1")?;
+        let render_target = resources
+            .render_target
+            .as_ref()
+            .context("render target missing")?;
         let render_target_view = resources
             .render_target_view
             .as_ref()
@@ -1056,12 +1164,7 @@ impl D3D11Renderer {
             .depth_stencil_view
             .as_ref()
             .context("missing depth stencil view")?;
-        let whole_target = DamageRegion {
-            left: 0,
-            top: 0,
-            right: self.width as i32,
-            bottom: self.height as i32,
-        };
+        let whole_target = self.whole_target();
         let regions = match damage {
             Some(damage) => damage
                 .sparse_regions()
@@ -1069,8 +1172,54 @@ impl D3D11Renderer {
             None => slice::from_ref(&whole_target),
         };
 
+        let damaged_rects = |region: DamageRegion| {
+            let mut rects = [RECT::default(); MAX_DAMAGE_REGIONS];
+            let mut count = 0;
+            for damaged in regions {
+                let damaged = region.intersect(*damaged);
+                if !damaged.is_empty() {
+                    rects[count] = rect(damaged);
+                    count += 1;
+                }
+            }
+            (rects, count)
+        };
         let mut draw_solid = false;
-        for (quad_id, quad) in quads.iter().enumerate() {
+        for quad_id in 0..=quads.len() {
+            if let Some(picture) = picture.filter(|picture| picture.quads_below == quad_id) {
+                let (rects, count) = damaged_rects(picture.region);
+                let depth = quad_depth(quad_id as u32, depth_scale);
+                // SAFETY: the textures and the view belong to the context's device, and the
+                // textures have the same format. The rectangles lie within the target and within
+                // the picture, whose pixels fill its texture.
+                unsafe {
+                    for rect in &rects[..count] {
+                        context.CopySubresourceRegion(
+                            render_target,
+                            0,
+                            rect.left as u32,
+                            rect.top as u32,
+                            0,
+                            &picture.texture,
+                            0,
+                            Some(&D3D11_BOX {
+                                left: (rect.left - picture.region.left) as u32,
+                                top: (rect.top - picture.region.top) as u32,
+                                front: 0,
+                                right: (rect.right - picture.region.left) as u32,
+                                bottom: (rect.bottom - picture.region.top) as u32,
+                                back: 1,
+                            }),
+                        );
+                    }
+                    if count > 0 {
+                        context.ClearView(depth_view, &[depth; 4], Some(&rects[..count]));
+                    }
+                }
+            }
+            let Some(quad) = quads.get(quad_id) else {
+                break;
+            };
             let (region, color) = match solid_fill(quad) {
                 SolidFill::None => continue,
                 SolidFill::Uncertain => {
@@ -1079,21 +1228,18 @@ impl D3D11Renderer {
                 }
                 SolidFill::Pixels(region, color) => (region, color),
             };
-            let mut rects = [RECT::default(); MAX_DAMAGE_REGIONS];
-            let mut count = 0;
-            for damaged in regions {
-                let cleared = region.intersect(*damaged);
-                if !cleared.is_empty() {
-                    rects[count] = rect(cleared);
-                    count += 1;
-                }
+            let below = picture.filter(|picture| quad_id < picture.quads_below);
+            if below.is_some_and(|picture| region.intersect(picture.region) == region) {
+                continue;
             }
+            let (rects, count) = damaged_rects(region);
             if count == 0 {
                 continue;
             }
             let rects = &rects[..count];
             let color = Rgba::from(color);
-            let depth = quad_depth(quad_id as u32, depth_scale);
+            let layer = quad_id + usize::from(picture.is_some() && below.is_none());
+            let depth = quad_depth(layer as u32, depth_scale);
             // SAFETY: both views belong to the context's device, and the colors and rectangles
             // outlive the calls.
             unsafe {
@@ -1143,6 +1289,7 @@ impl D3D11Renderer {
         self.width = width;
         self.height = height;
         self.damage.reset();
+        self.kept_picture = None;
         self.presented = None;
 
         // Clear the render target before resizing
@@ -1703,7 +1850,7 @@ struct GlobalParams {
     is_bgr: u32,
     depth_scale: f32,
     sparse_damage: u32,
-    _pad: u32,
+    quads_below_picture: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

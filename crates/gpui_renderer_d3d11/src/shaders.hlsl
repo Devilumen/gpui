@@ -6,7 +6,8 @@ cbuffer GlobalParams: register(b0) {
     uint is_bgr;
     float depth_scale;
     uint sparse_damage;
-    uint global_pad;
+    // The picture that the frame copies is above this many quads, or above all of them.
+    uint quads_below_picture;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -115,7 +116,9 @@ float4 to_device_position(float2 unit_vertex, Bounds bounds) {
 }
 
 float quad_depth(uint quad_id) {
-    return saturate(float(quad_id + 1u) * depth_scale);
+    // A copied picture has a depth of its own, between the quads below and above it.
+    uint layer = quad_id + (quad_id >= quads_below_picture ? 2u : 1u);
+    return saturate(float(layer) * depth_scale);
 }
 
 static const float4 CULLED_POSITION = float4(0.0, 0.0, 0.0, 1.0);

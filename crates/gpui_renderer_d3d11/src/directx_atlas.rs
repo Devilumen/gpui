@@ -3,7 +3,8 @@ use etagere::AtlasAllocator;
 use std::cell::RefCell;
 use windows::Win32::Graphics::{
     Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
         ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
     },
     Dxgi::Common::{
@@ -40,6 +41,17 @@ fn texture_format(kind: AtlasTextureKind) -> (DXGI_FORMAT, u8) {
         AtlasTextureKind::Monochrome => (DXGI_FORMAT_R8_UNORM, 1),
         AtlasTextureKind::Polychrome => (DXGI_FORMAT_B8G8R8A8_UNORM, 4),
         AtlasTextureKind::Subpixel => (DXGI_FORMAT_R8G8B8A8_UNORM, 4),
+    }
+}
+
+fn device_box(bounds: Bounds<DevicePixels>) -> D3D11_BOX {
+    D3D11_BOX {
+        left: bounds.left().0 as u32,
+        top: bounds.top().0 as u32,
+        front: 0,
+        right: bounds.right().0 as u32,
+        bottom: bounds.bottom().0 as u32,
+        back: 1,
     }
 }
 
@@ -120,6 +132,79 @@ impl DirectXAtlas {
         }
         let texture = state.backend.texture(id)?;
         Some([Some(texture.backing.view.clone())])
+    }
+
+    /// Whether every texel of an image is opaque. Reads them back, which waits for the device.
+    pub(crate) fn is_opaque(&self, tile: &AtlasTile) -> anyhow::Result<bool> {
+        if tile.texture_id.kind != AtlasTextureKind::Polychrome
+            || self.get_texture_view(tile.texture_id).is_none()
+        {
+            return Ok(false);
+        }
+        let state = self.state.borrow();
+        let textures = &state.backend;
+        let texture = textures
+            .texture(tile.texture_id)
+            .context("the tile's texture is missing")?;
+        let bounds = tile.bounds;
+        let (width, height) = (bounds.size.width.0 as u32, bounds.size.height.0 as u32);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: texture_format(tile.texture_id.kind).0,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut texels = None;
+        // SAFETY: the description and the output slot are valid for the duration of the call.
+        unsafe {
+            textures
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut texels))?
+        };
+        let texels = texels.context("creating a staging texture returned nothing")?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: both textures belong to the context's device and have the same format, and the
+        // tile lies within its texture. The staging texture was created for reading.
+        unsafe {
+            textures.device_context.CopySubresourceRegion(
+                &texels,
+                0,
+                0,
+                0,
+                0,
+                &texture.backing.texture,
+                0,
+                Some(&device_box(bounds)),
+            );
+            textures
+                .device_context
+                .Map(&texels, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        }
+        let is_opaque = (0..height as usize).all(|row| {
+            // SAFETY: `Map` succeeded, so each of the `height` rows has `width` texels of four
+            // bytes at a multiple of `RowPitch`, readable until `Unmap`.
+            let row = unsafe {
+                std::slice::from_raw_parts(
+                    mapped
+                        .pData
+                        .cast::<[u8; 4]>()
+                        .byte_add(row * mapped.RowPitch as usize),
+                    width as usize,
+                )
+            };
+            row.iter().all(|texel| texel[3] == u8::MAX)
+        });
+        // SAFETY: the texture is mapped, and no slice of it is left.
+        unsafe { textures.device_context.Unmap(&texels, 0) };
+        Ok(is_opaque)
     }
 
     /// Whether the atlas changed since [`take_changes`](Self::take_changes) was last called.
@@ -575,14 +660,7 @@ impl DirectXAtlasTexture {
             device_context.UpdateSubresource(
                 &self.backing.texture,
                 0,
-                Some(&D3D11_BOX {
-                    left: bounds.left().0 as u32,
-                    top: bounds.top().0 as u32,
-                    front: 0,
-                    right: bounds.right().0 as u32,
-                    bottom: bounds.bottom().0 as u32,
-                    back: 1,
-                }),
+                Some(&device_box(bounds)),
                 bytes.as_ptr() as _,
                 row_pitch,
                 0,
