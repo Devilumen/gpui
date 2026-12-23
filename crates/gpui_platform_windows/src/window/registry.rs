@@ -37,6 +37,7 @@ impl WindowRegistry {
             windows: RefCell::default(),
             vsync: Arc::new(VsyncWindows {
                 windows: RwLock::default(),
+                display_on: AtomicBool::new(true),
                 validation_number,
             }),
         })
@@ -163,6 +164,16 @@ impl WindowRegistry {
         Arc::downgrade(&self.vsync)
     }
 
+    /// Whether the display of this session is on. Until Windows reports its
+    /// state, it counts as on.
+    pub(crate) fn display_on(&self) -> bool {
+        self.vsync.display_on.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_display_on(&self, on: bool) {
+        self.vsync.display_on.store(on, Ordering::Release);
+    }
+
     pub(super) fn set_refresh_interval(&self, hwnd: HWND, interval: Option<Duration>) {
         if let Some(window) = self
             .vsync
@@ -196,6 +207,7 @@ fn thread_windows() -> Option<Vec<HWND>> {
 /// waits for that use to finish before the UI thread can destroy the HWND.
 pub(crate) struct VsyncWindows {
     windows: RwLock<SmallVec<[VsyncWindow; 4]>>,
+    display_on: AtomicBool,
     validation_number: usize,
 }
 
@@ -251,9 +263,12 @@ impl VsyncWindows {
             return false;
         }
         let mut needs_vsync = false;
+        // The compositor keeps its pace while the display is off, so nothing
+        // else would stop the frames that no one can see.
+        let display_on = self.display_on.load(Ordering::Acquire);
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
-            let shown = is_shown_and_not_minimized(hwnd);
+            let shown = display_on && is_shown_and_not_minimized(hwnd);
             let presentable = shown && !is_cloaked(hwnd);
             let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
             if was_presentable != presentable {

@@ -31,7 +31,10 @@ use windows::{
             Ole::*,
             Power::*,
             SystemInformation::*,
-            SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
+            SystemServices::{
+                GUID_POWER_SAVING_STATUS, GUID_SESSION_DISPLAY_STATUS, MONITOR_DISPLAY_STATE,
+                POWER_REQUEST_CONTEXT_VERSION, PowerMonitorOff,
+            },
             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
         },
         UI::{
@@ -79,6 +82,7 @@ pub struct WindowsPlatform {
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
+    display_status_notification: RefCell<Option<HPOWERNOTIFY>>,
     disable_direct_composition: bool,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
@@ -314,6 +318,7 @@ impl WindowsPlatform {
             text_system,
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
+            display_status_notification: RefCell::new(None),
             disable_direct_composition,
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
@@ -330,6 +335,32 @@ impl WindowsPlatform {
     #[cfg(test)]
     pub(crate) fn dispatch_next_message_for_test(&self, max_paint_delay: Duration) {
         self.inner.dispatch_next_message(max_paint_delay);
+    }
+
+    /// Broadcasts the display status as Windows does.
+    #[cfg(test)]
+    pub(crate) fn broadcast_display_status_for_test(&self, status: MONITOR_DISPLAY_STATE) {
+        // `POWERBROADCAST_SETTING` with room for the 4-byte status.
+        #[repr(C)]
+        struct DisplayStatus {
+            power_setting: GUID,
+            data_length: u32,
+            data: MONITOR_DISPLAY_STATE,
+        }
+        let setting = DisplayStatus {
+            power_setting: GUID_SESSION_DISPLAY_STATUS,
+            data_length: 4,
+            data: status,
+        };
+        // SAFETY: The setting outlives this synchronous broadcast to the test's window.
+        unsafe {
+            SendMessageW(
+                self.handle,
+                WM_POWERBROADCAST,
+                Some(WPARAM(PBT_POWERSETTINGCHANGE as usize)),
+                Some(LPARAM(&raw const setting as isize)),
+            );
+        }
     }
 
     #[cfg(test)]
@@ -438,7 +469,25 @@ impl WindowsPlatform {
         });
         *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
         self.begin_vsync_thread(device_monitor);
+        self.watch_display_status();
         Ok(())
+    }
+
+    /// Windows sends the current status right after the registration, then
+    /// every change.
+    fn watch_display_status(&self) {
+        let mut notification = self.display_status_notification.borrow_mut();
+        if notification.is_none() {
+            // SAFETY: The platform window receives broadcasts until unregistration.
+            *notification = unsafe {
+                RegisterPowerSettingNotification(
+                    HANDLE(self.handle.0),
+                    &GUID_SESSION_DISPLAY_STATUS,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+                .log_err()
+            };
+        }
     }
 
     /// Stops vsync and releases the graphics session. No window may be open.
@@ -1561,6 +1610,15 @@ impl WindowsPlatformInner {
         if matches!(event, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
             self.wake_vsync();
         }
+        if event == PBT_POWERSETTINGCHANGE
+            // SAFETY: Windows supplies the setting for this broadcast only.
+            && let Some(on) = unsafe { session_display_on(lparam) }
+        {
+            // The vsync worker reports the new visibility to the windows.
+            self.windows.set_display_on(on);
+            self.wake_vsync();
+            return Some(1);
+        }
         let project: fn(&PlatformCallbacks) -> &Cell<Option<Box<dyn FnMut()>>> = match event {
             PBT_APMSUSPEND => |callbacks| &callbacks.system_sleep,
             PBT_APMRESUMEAUTOMATIC => |callbacks| &callbacks.system_wake,
@@ -1630,17 +1688,41 @@ fn saver_mode(enabled: bool) -> PowerMode {
     }
 }
 
-unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
-    let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
-    if setting.PowerSetting != GUID_POWER_SAVING_STATUS || setting.DataLength != 4 {
+/// Reads the 4-byte value of `setting` from a `PBT_POWERSETTINGCHANGE` broadcast.
+///
+/// # Safety
+///
+/// `lparam` must be null or the one Windows supplied, during its broadcast.
+unsafe fn power_setting(lparam: LPARAM, setting: GUID) -> Option<u32> {
+    // SAFETY: The caller passes a null or valid pointer.
+    let broadcast = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
+    if broadcast.PowerSetting != setting || broadcast.DataLength != 4 {
         return None;
     }
-    let data = unsafe {
-        std::ptr::addr_of!(setting.Data)
+    // SAFETY: `DataLength` says that 4 bytes follow, with no alignment promised.
+    Some(unsafe {
+        std::ptr::addr_of!(broadcast.Data)
             .cast::<u32>()
             .read_unaligned()
-    };
-    match data {
+    })
+}
+
+/// # Safety
+///
+/// As for [`power_setting`].
+unsafe fn session_display_on(lparam: LPARAM) -> Option<bool> {
+    // SAFETY: The caller upholds the contract of `power_setting`.
+    let state = unsafe { power_setting(lparam, GUID_SESSION_DISPLAY_STATUS)? };
+    // A dimmed display still shows the windows.
+    Some(MONITOR_DISPLAY_STATE(state as i32) != PowerMonitorOff)
+}
+
+/// # Safety
+///
+/// As for [`power_setting`].
+unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
+    // SAFETY: The caller upholds the contract of `power_setting`.
+    match unsafe { power_setting(lparam, GUID_POWER_SAVING_STATUS)? } {
         0 => Some(false),
         1 => Some(true),
         _ => None,
@@ -1659,6 +1741,10 @@ impl Drop for WindowsPlatform {
                 UnregisterSuspendResumeNotification(notification).log_err();
             }
             if let Some(notification) = self.power_saving_notification.borrow_mut().take() {
+                UnregisterPowerSettingNotification(notification).log_err();
+            }
+            if let Some(notification) = self.display_status_notification.borrow_mut().take() {
+                // SAFETY: notification was returned by RegisterPowerSettingNotification.
                 UnregisterPowerSettingNotification(notification).log_err();
             }
             DestroyWindow(self.handle)
