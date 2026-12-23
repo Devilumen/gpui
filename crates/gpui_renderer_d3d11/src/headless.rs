@@ -700,6 +700,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn clearing_solid_quads_matches_drawing_them() -> Result<()> {
+        use gpui::{CornerCurve, Edges};
+
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        if !renderer.supports_sparse_damage() {
+            return Ok(());
+        }
+        renderer.try_resize(device_size(400, 300))?;
+        let fractions = [0.0, 0.25, 0.495, 0.5, 0.505, 0.52, 0.75, 0.999];
+        for (index, fraction) in fractions.into_iter().enumerate() {
+            let quads = (0..160).map(|i| {
+                let step = |multiplier: usize, count: usize| ((i * multiplier) % count) as f32;
+                let mut quad = solid_quad(
+                    step(37, 380) - 10.0 + fraction,
+                    step(53, 280) - 10.0 + fractions[(i + index) % fractions.len()],
+                    step(29, 90) + 1.0 + fractions[(i / 3) % fractions.len()],
+                    step(31, 80) + 1.0,
+                    gpui::hsla(step(17, 100) / 99.0, 0.7, step(13, 100) / 99.0, 1.0),
+                );
+                match i % 5 {
+                    0 => quad.background = gpui::red().opacity(0.5).into(),
+                    1 => quad.corner_radii = Corners::all(9.5.into()),
+                    2 => {
+                        quad.corner_radii.top_left = 14.0.into();
+                        quad.corner_curve = CornerCurve::Continuous;
+                        quad.border_widths = Edges::all(1.5.into());
+                        quad.border_color = gpui::blue();
+                    }
+                    3 => quad.content_mask.bounds = scaled_bounds(50.3, 40.0, 250.0, 199.6),
+                    _ => {}
+                }
+                quad.into()
+            });
+            let (cleared, drawn) =
+                renderer.cleared_and_drawn_quads(&scene(&quads.collect::<Vec<_>>()))?;
+            assert!(cleared.pixels().iter().any(|pixel| pixel[3] == 255));
+            assert!(cleared == drawn, "{fraction}");
+        }
+        Ok(())
+    }
+
     fn assert_nearly_equal(actual: &gpui::BgraImage, expected: &gpui::BgraImage, case: &str) {
         for (index, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
             assert!(

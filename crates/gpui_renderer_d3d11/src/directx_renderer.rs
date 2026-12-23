@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, CornerCurve, Corners, DevicePixels, Edges, GpuSpecs, Hsla, MonochromeSprite,
+    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
+    PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -271,6 +272,80 @@ fn supports_depth_clear_view(device: &ID3D11Device) -> bool {
     result.is_ok() && options.ClearViewAlsoSupportsDepthOnlyFormats.as_bool()
 }
 
+/// A smaller interior isn't worth clearing. The quad pass draws it with the edges.
+const MIN_CLEARED_INTERIOR: i64 = 1024;
+
+/// The part of a quad that's one opaque color.
+enum SolidFill {
+    None,
+    /// An edge is too close to the center of a pixel to tell which side it's on.
+    Uncertain,
+    Pixels(Region, Hsla),
+}
+
+fn solid_fill(quad: &Quad) -> SolidFill {
+    let Some(color) = quad.background.as_solid().filter(|color| color.a >= 1.0) else {
+        return SolidFill::None;
+    };
+    let clip = quad.bounds.intersect(&quad.content_mask.bounds);
+    let edges = [clip.left(), clip.top(), clip.right(), clip.bottom()].map(|edge| edge.as_f32());
+    let is_shaped =
+        quad.corner_radii != Corners::default() || quad.border_widths != Edges::default();
+    let [left, top, right, bottom] = if is_shaped {
+        // The same interior as in `opaque_quad_position`, without the pixels on its edges.
+        let radii = &quad.corner_radii;
+        let radius = radii
+            .top_left
+            .max(radii.top_right)
+            .max(radii.bottom_left)
+            .max(radii.bottom_right)
+            .as_f32();
+        let reach = match quad.corner_curve {
+            CornerCurve::Circular => radius,
+            CornerCurve::Continuous => radius * 1.53,
+        };
+        let borders = &quad.border_widths;
+        let mut inset_x = borders.left.max(borders.right).as_f32();
+        let mut inset_y = borders.top.max(borders.bottom).as_f32();
+        if quad.bounds.size.width >= quad.bounds.size.height {
+            inset_x = inset_x.max(reach);
+        } else {
+            inset_y = inset_y.max(reach);
+        }
+        [
+            edges[0]
+                .max(quad.bounds.left().as_f32() + inset_x + 1.0)
+                .ceil(),
+            edges[1]
+                .max(quad.bounds.top().as_f32() + inset_y + 1.0)
+                .ceil(),
+            edges[2]
+                .min(quad.bounds.right().as_f32() - inset_x - 1.0)
+                .floor(),
+            edges[3]
+                .min(quad.bounds.bottom().as_f32() - inset_y - 1.0)
+                .floor(),
+        ]
+    } else {
+        // Drawing a rectangle fills the pixels whose center is inside.
+        let is_uncertain = |edge: &f32| (edge - edge.floor() - 0.5).abs() < 0.01;
+        if edges.iter().any(is_uncertain) {
+            return SolidFill::Uncertain;
+        }
+        edges.map(f32::round)
+    };
+    let region = Region {
+        left: left as i32,
+        top: top as i32,
+        right: right as i32,
+        bottom: bottom as i32,
+    };
+    if region.is_empty() || (is_shaped && region.area() < MIN_CLEARED_INTERIOR) {
+        return SolidFill::None;
+    }
+    SolidFill::Pixels(region, color)
+}
+
 impl From<Region> for RECT {
     fn from(region: Region) -> Self {
         Self {
@@ -415,11 +490,31 @@ impl D3D11Renderer {
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
-        self.draw_opaque_quads(&scene.quads)?;
+        self.draw_opaque_quads(&scene.quads, true)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.draw_quads(0, count)?;
         Ok((opaque, self.read_render_target(raw)?))
+    }
+
+    /// Renders the quads of `scene` with solid ones cleared, and with all of them drawn.
+    #[cfg(test)]
+    pub(crate) fn cleared_and_drawn_quads(
+        &mut self,
+        scene: &Scene,
+    ) -> Result<(gpui::BgraImage, gpui::BgraImage)> {
+        let count = scene.quads.len();
+        let scale = quad_depth_scale(count);
+        let raw = WindowBackgroundAppearance::Opaque;
+        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.upload_scene_buffers(scene)?;
+        self.clear_opaque_quads(&scene.quads, scale, None)?;
+        self.draw_quads(0, count)?;
+        let cleared = self.read_render_target(raw)?;
+        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.draw_opaque_quads(&scene.quads, true)?;
+        self.draw_quads(0, count)?;
+        Ok((cleared, self.read_render_target(raw)?))
     }
 
     pub(crate) fn supports_sparse_damage(&self) -> bool {
@@ -729,7 +824,11 @@ impl D3D11Renderer {
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            self.draw_opaque_quads(&scene.quads)?;
+            if self.supports_sparse_damage() {
+                self.clear_opaque_quads(&scene.quads, depth_scale, damage)?;
+            } else {
+                self.draw_opaque_quads(&scene.quads, true)?;
+            }
         }
 
         let mut quad_cursor: u32 = 0;
@@ -901,7 +1000,82 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quads: &[Quad]) -> Result<()> {
+    /// Has the same result as [`draw_opaque_quads`](Self::draw_opaque_quads), but clears the
+    /// color and depth of solid quads instead of drawing them, which is much cheaper on WARP.
+    fn clear_opaque_quads(
+        &self,
+        quads: &[Quad],
+        depth_scale: f32,
+        damage: Option<&Damage>,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let context = devices
+            .device_context1
+            .as_ref()
+            .context("clearing rectangles takes Direct3D 11.1")?;
+        let render_target_view = resources
+            .render_target_view
+            .as_ref()
+            .context("missing render target view")?;
+        let depth_view = resources
+            .depth_stencil_view
+            .as_ref()
+            .context("missing depth stencil view")?;
+        let whole_target = Region {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        };
+        let regions = match damage {
+            Some(damage) => damage
+                .sparse_regions()
+                .unwrap_or(slice::from_ref(&damage.bounds)),
+            None => slice::from_ref(&whole_target),
+        };
+
+        let mut draw_solid = false;
+        for (quad_id, quad) in quads.iter().enumerate() {
+            let (region, color) = match solid_fill(quad) {
+                SolidFill::None => continue,
+                SolidFill::Uncertain => {
+                    draw_solid = true;
+                    continue;
+                }
+                SolidFill::Pixels(region, color) => (region, color),
+            };
+            let mut rects = [RECT::default(); MAX_REGIONS];
+            let mut count = 0;
+            for damaged in regions {
+                let rect = region.intersect(*damaged);
+                if !rect.is_empty() {
+                    rects[count] = rect.into();
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let rects = &rects[..count];
+            let color = Rgba::from(color);
+            let depth = quad_depth(quad_id as u32, depth_scale);
+            // SAFETY: both views belong to the context's device, and the colors and rectangles
+            // outlive the calls.
+            unsafe {
+                context.ClearView(
+                    render_target_view,
+                    &[color.r, color.g, color.b, 1.0],
+                    Some(rects),
+                );
+                context.ClearView(depth_view, &[depth; 4], Some(rects));
+            }
+        }
+        // The depth test skips the pixels that were cleared.
+        self.draw_opaque_quads(quads, draw_solid)
+    }
+
+    fn draw_opaque_quads(&self, quads: &[Quad], draw_solid: bool) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -911,6 +1085,7 @@ impl D3D11Renderer {
                 .as_ref()
                 .context("batch params buffer missing")?,
             quads,
+            draw_solid,
         )
     }
 
@@ -1773,8 +1948,12 @@ impl OpaqueQuadPipeline {
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
         quads: &[Quad],
+        draw_solid: bool,
     ) -> Result<()> {
-        if quads.is_empty() {
+        let draw_gradients = quads
+            .iter()
+            .any(|quad| quad.background.as_solid().is_none());
+        if quads.is_empty() || !(draw_solid || draw_gradients) {
             return Ok(());
         }
         let quad_count = quads.len() as u32;
@@ -1791,11 +1970,10 @@ impl OpaqueQuadPipeline {
             &self.blend_state,
             &self.depth_stencil_state,
         );
-        unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
-        if quads
-            .iter()
-            .any(|quad| quad.background.as_solid().is_none())
-        {
+        if draw_solid {
+            unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
+        }
+        if draw_gradients {
             unsafe {
                 device_context.VSSetShader(&self.gradient_vertex, None);
                 device_context.PSSetShader(&self.gradient_fragment, None);
