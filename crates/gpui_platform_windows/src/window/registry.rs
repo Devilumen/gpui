@@ -10,7 +10,7 @@ use std::{
 
 use gpui::{FrameRequestSource, PlatformDisplay, PlatformFrameSignal};
 use gpui_util::ResultExt;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -21,7 +21,9 @@ use windows::Win32::{
 
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
 use crate::vsync_worker::VsyncWorker;
-use crate::window::{WindowsWindowInner, is_cloaked, is_shown_and_not_minimized};
+use crate::window::{
+    WindowsWindowInner, cover::CoverLimit, is_cloaked, is_shown_and_not_minimized,
+};
 use crate::wrapper::SafeHwnd;
 
 /// Keeps UI and vsync entries in registration order. Only the UI thread
@@ -37,6 +39,7 @@ impl WindowRegistry {
             windows: RefCell::default(),
             vsync: Arc::new(VsyncWindows {
                 windows: RwLock::default(),
+                display_on: AtomicBool::new(true),
                 validation_number,
                 refresh_dirty,
             }),
@@ -56,6 +59,7 @@ impl WindowRegistry {
             handle: hwnd.into(),
             frame_signal: window.state.frame_signal.clone(),
             frame_requested: window.state.frame_requested.clone(),
+            cover_limit: Mutex::default(),
             presentable: AtomicBool::new(false),
             refresh_interval_nanos: AtomicU64::new(refresh_interval_nanos(
                 window.state.display.get().refresh_interval(),
@@ -162,6 +166,26 @@ impl WindowRegistry {
         }
     }
 
+    /// Whether the display of this session is on. Until Windows reports its
+    /// state, it counts as on.
+    pub(crate) fn display_on(&self) -> bool {
+        self.vsync.display_on.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_display_on(&self, on: bool) {
+        self.vsync.display_on.store(on, Ordering::Release);
+    }
+
+    /// Lets the window draw at once again. Returns whether it seemed to be covered.
+    pub(super) fn uncover(&self, hwnd: HWND) -> bool {
+        self.vsync
+            .windows
+            .read()
+            .iter()
+            .find(|window| window.handle.as_raw() == hwnd)
+            .is_some_and(|window| window.cover_limit.lock().uncover())
+    }
+
     pub(crate) fn vsync_windows(&self) -> std::sync::Weak<VsyncWindows> {
         Arc::downgrade(&self.vsync)
     }
@@ -199,6 +223,7 @@ fn thread_windows() -> Option<Vec<HWND>> {
 /// waits for that use to finish before the UI thread can destroy the HWND.
 pub(crate) struct VsyncWindows {
     windows: RwLock<SmallVec<[VsyncWindow; 4]>>,
+    display_on: AtomicBool,
     validation_number: usize,
     refresh_dirty: Arc<AtomicBool>,
 }
@@ -207,6 +232,7 @@ struct VsyncWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
     frame_requested: Arc<AtomicBool>,
+    cover_limit: Mutex<CoverLimit>,
     presentable: AtomicBool,
     refresh_interval_nanos: AtomicU64,
 }
@@ -229,7 +255,8 @@ impl VsyncWindows {
     /// Invalidate each presentable window that requested a frame or just
     /// became presentable. Return whether any window needs the compositor
     /// clock: an invalidated window may request another frame, and a visible,
-    /// cloaked window can uncloak without a window message.
+    /// cloaked window can uncloak without a window message. The frame of a
+    /// covered window can wait. The worker then scans again soon.
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
@@ -254,10 +281,15 @@ impl VsyncWindows {
         if worker.is_stopped() {
             return false;
         }
+        let now = signal_at.unwrap_or_else(gpui_scheduler::Instant::now);
         let mut needs_vsync = false;
+        let mut frame_waits = false;
+        // The compositor keeps its pace while the display is off, so nothing
+        // else would stop the frames that no one can see.
+        let display_on = self.display_on.load(Ordering::Acquire);
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
-            let shown = is_shown_and_not_minimized(hwnd);
+            let shown = display_on && is_shown_and_not_minimized(hwnd);
             let presentable = shown && !is_cloaked(hwnd);
             let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
             if was_presentable != presentable {
@@ -282,10 +314,17 @@ impl VsyncWindows {
             // Requests made while the window couldn't be presented are kept
             // until now. A window that just became presentable gets a frame
             // either way.
-            let requested = window.frame_requested.swap(false, Ordering::AcqRel);
-            if !requested && was_presentable {
-                continue;
+            if was_presentable {
+                if !window.frame_requested.load(Ordering::Acquire) {
+                    continue;
+                }
+                if window.cover_limit.lock().delays_frame(hwnd, now) {
+                    frame_waits = true;
+                    continue;
+                }
             }
+            window.frame_requested.store(false, Ordering::Release);
+            window.cover_limit.lock().frame_requested(now);
             needs_vsync = true;
             if let Some(signal_at) = signal_at {
                 window.frame_signal.record(signal_at, signal_source);
@@ -294,6 +333,7 @@ impl VsyncWindows {
                 window.frame_requested.store(true, Ordering::Release);
             }
         }
+        worker.set_frame_waits(frame_waits);
         needs_vsync
     }
 

@@ -4,6 +4,8 @@ pub(crate) mod direct_manipulation;
 mod events;
 mod registry;
 
+pub(crate) mod cover;
+
 use std::{
     cell::{Cell, RefCell},
     num::{NonZeroIsize, NonZeroU32},
@@ -575,11 +577,12 @@ impl WindowsWindowInner {
         self.resources.registry.remove(self.hwnd);
     }
 
-    /// Whether the window is being presented: shown and not minimized. Windows
-    /// has no notification for a window fully covered by other windows, so
-    /// that case reports `Visible`.
+    /// Whether the window is being presented: shown and not minimized, on a
+    /// display that is on. Windows has no notification for a window fully
+    /// covered by other windows, so that case reports `Visible`, but [`cover`]
+    /// makes frames rare then.
     fn visibility(&self) -> WindowVisibility {
-        if is_window_presentable(self.hwnd) {
+        if self.resources.registry.display_on() && is_window_presentable(self.hwnd) {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -3244,6 +3247,134 @@ pub(crate) mod tests {
                     "a refresh did not invalidate the window"
                 );
                 serve_vsync_until_idle(&vsync, &worker, hwnd)
+            },
+        )?
+    }
+
+    #[test]
+    fn a_window_gets_no_frames_while_the_display_is_off() -> anyhow::Result<()> {
+        use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
+        use gpui::{WindowBounds, WindowVisibility};
+        use std::rc::Rc;
+        use windows::Win32::{
+            System::SystemServices::{PowerMonitorDim, PowerMonitorOff, PowerMonitorOn},
+            UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW},
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let visibility = async |cx: &mut gpui::AsyncWindowContext| {
+                    let reported = WM_GPUI_PRESENTABILITY_CHANGED;
+                    let mut message = MSG::default();
+                    // SAFETY: Dispatch only the vsync scan's messages to the live test window.
+                    unsafe {
+                        while PeekMessageW(&mut message, Some(hwnd), reported, reported, PM_REMOVE)
+                            .as_bool()
+                        {
+                            DispatchMessageW(&message);
+                        }
+                    }
+                    // The window reports its visibility from the foreground queue.
+                    cx.foreground_executor().spawn(async {}).await;
+                    handle.update(cx, |_, window, _| window.visibility())
+                };
+                anyhow::ensure!(visibility(cx).await? == WindowVisibility::Visible);
+
+                for on in [PowerMonitorOn, PowerMonitorDim] {
+                    platform.broadcast_display_status_for_test(PowerMonitorOff);
+                    handle.update(cx, |_, window, _| window.refresh())?;
+                    anyhow::ensure!(
+                        !request_frames(&vsync, &worker) && !is_invalidated(hwnd),
+                        "a frame was requested while the display is off"
+                    );
+                    anyhow::ensure!(visibility(cx).await? == WindowVisibility::Hidden);
+
+                    let woken = worker.woken_by(|| platform.broadcast_display_status_for_test(on));
+                    anyhow::ensure!(woken, "display status {on:?} did not wake vsync");
+                    anyhow::ensure!(
+                        request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                        "no frame was requested after display status {on:?}"
+                    );
+                    anyhow::ensure!(visibility(cx).await? == WindowVisibility::Visible);
+                    serve_vsync_until_idle(&vsync, &worker, hwnd)?;
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_covered_window_draws_rarely_until_it_is_seen_again() -> anyhow::Result<()> {
+        use super::cover::{COVER_CHECK_INTERVAL, is_opaque, tests::Cover};
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::{rc::Rc, time::Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WA_ACTIVE, WM_ACTIVATE};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                let start = Instant::now() + Duration::from_secs(10);
+                // Draws the window if a scan so many milliseconds after the start asks for that.
+                let draws_at = |milliseconds| {
+                    let at = start + Duration::from_millis(milliseconds);
+                    let active =
+                        vsync.request_frames(&worker, Some(at), FrameRequestSource::LocalSchedule);
+                    let invalidated = is_invalidated(hwnd);
+                    paint(hwnd)?;
+                    anyhow::ensure!(active == invalidated, "at {milliseconds} ms");
+                    anyhow::Ok(invalidated)
+                };
+
+                window.request_vsync_frame();
+                anyhow::ensure!(draws_at(0)? && !draws_at(10)?);
+                window.request_vsync_frame();
+                anyhow::ensure!(draws_at(20)?, "a window in view draws at once");
+
+                let cover = Cover::new(super::visible_frame_rect(hwnd)?)?;
+                window.request_vsync_frame();
+                anyhow::ensure!(!draws_at(300)? && !draws_at(1019)?, "covered");
+                anyhow::ensure!(worker.idle_check_interval() == COVER_CHECK_INTERVAL);
+                anyhow::ensure!(draws_at(1020)?, "a second after the last frame");
+                anyhow::ensure!(!draws_at(1300)?, "nothing is left to draw");
+                anyhow::ensure!(worker.idle_check_interval() > COVER_CHECK_INTERVAL);
+
+                window.request_vsync_frame();
+                anyhow::ensure!(!draws_at(1400)?, "covered again");
+                drop(cover);
+                anyhow::ensure!(!draws_at(1599)?, "the last look was too recent");
+                anyhow::ensure!(draws_at(1600)?, "the next look finds it uncovered");
+
+                let cover = Cover::new(super::visible_frame_rect(hwnd)?)?;
+                window.request_vsync_frame();
+                anyhow::ensure!(!draws_at(1900)?, "covered once more");
+                drop(cover);
+                let woken = worker.woken_by(|| {
+                    // SAFETY: The test owns this live HWND. The message carries no pointers.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_ACTIVATE,
+                            Some(super::WPARAM(WA_ACTIVE as usize)),
+                            None,
+                        );
+                    }
+                });
+                anyhow::ensure!(woken && draws_at(1901)?, "activating it doesn't wait");
+
+                anyhow::ensure!(!is_opaque(hwnd), "GPUI windows can be transparent");
+                Ok(())
             },
         )?
     }

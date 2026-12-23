@@ -1,6 +1,6 @@
-use std::rc::Rc;
+use std::{rc::Rc, thread::JoinHandle};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
 use windows::Win32::Foundation::HWND;
 
@@ -28,6 +28,30 @@ impl GraphicsSession {
 
     fn uses_direct_composition(&self) -> bool {
         match *self {}
+    }
+}
+
+/// A graphics session that another thread creates while the UI thread starts the platform.
+///
+/// Loading the GPU driver takes most of the time until an app shows its first window.
+pub(crate) struct PendingGraphics(JoinHandle<Result<GraphicsSession>>);
+
+impl PendingGraphics {
+    pub(crate) fn spawn(
+        create: impl FnOnce() -> Result<GraphicsSession> + Send + 'static,
+    ) -> Result<Self> {
+        std::thread::Builder::new()
+            .name("GraphicsSession".to_owned())
+            .spawn(create)
+            .map(Self)
+            .context("spawning a thread for the graphics session")
+    }
+
+    /// Waits for the session.
+    pub(crate) fn finish(self) -> Result<GraphicsSession> {
+        self.0
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 }
 

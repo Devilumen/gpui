@@ -119,10 +119,10 @@ pub use keystroke::*;
 /// differs:
 ///
 /// * macOS: `NSWindow.occlusionState`. Covers all of the cases above.
-/// * Windows: `WS_VISIBLE` and the minimized state. Windows keeps compositing
-///   covered windows for thumbnails and Alt-Tab and offers no occlusion
-///   notification, so a fully covered window stays `Visible`. Display sleep is
-///   not reported either.
+/// * Windows: `WS_VISIBLE`, the minimized state and display sleep. Windows
+///   keeps compositing covered windows for thumbnails and Alt-Tab and offers
+///   no occlusion notification, so a fully covered window stays `Visible`.
+///   GPUI looks for such windows itself and draws them about once per second.
 /// * Wayland: the `xdg_toplevel` `suspended` state (xdg-shell v6). Compositors
 ///   that don't support it never report `Hidden`.
 /// * X11: mapped state, `_NET_WM_STATE_HIDDEN` and `VisibilityNotify`.

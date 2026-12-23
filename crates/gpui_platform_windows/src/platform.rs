@@ -32,7 +32,10 @@ use windows::{
             Ole::*,
             Power::*,
             SystemInformation::*,
-            SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
+            SystemServices::{
+                GUID_POWER_SAVING_STATUS, GUID_SESSION_DISPLAY_STATUS, MONITOR_DISPLAY_STATE,
+                POWER_REQUEST_CONTEXT_VERSION, PowerMonitorOff,
+            },
             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
         },
         UI::{
@@ -50,7 +53,7 @@ use crate::dialog::{self, DialogOwner};
 use crate::direct_write::DirectWriteTextSystem;
 use crate::dispatcher::ForegroundQueue;
 use crate::display::WindowsDisplay;
-use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
+use crate::graphics::{GraphicsSession, PendingGraphics, WINDOWING_REQUIRES_D3D11, WindowGraphics};
 use crate::keyboard::WindowsKeyboardLayout;
 use crate::messages::{
     WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_GPU_DEVICE_LOST,
@@ -77,12 +80,15 @@ pub struct WindowsPlatform {
     window_resources: Option<Rc<WindowResources>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
+    /// Started with the platform and taken when `run` starts.
+    pending_graphics: Cell<Option<PendingGraphics>>,
     // The below members will never change throughout the entire lifecycle of the app.
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
+    display_status_notification: RefCell<Option<HPOWERNOTIFY>>,
     disable_direct_composition: bool,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
@@ -210,7 +216,18 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
-        Self::create(headless)
+        let can_show_windows =
+            !headless && check_can_show_windows(&GraphicalEnvironment::detect()).is_ok();
+        let pending_graphics = can_show_windows
+            .then(|| {
+                let disable_direct_composition = is_direct_composition_disabled();
+                PendingGraphics::spawn(move || GraphicsSession::new(disable_direct_composition))
+                    .log_err()
+            })
+            .flatten();
+        let platform = Self::create(headless)?;
+        platform.pending_graphics.set(pending_graphics);
+        Ok(platform)
     }
 
     /// Runs the native message loop for hidden test windows without a GPU or vsync.
@@ -290,8 +307,6 @@ impl WindowsPlatform {
         let handle = result?;
         inner.monitor_power_mode(power_subscription);
 
-        let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
-            .is_ok_and(|value| value == "true" || value == "1");
         let foreground_executor = inner.foreground.executor().clone();
         let system_notifications =
             SystemNotificationState::new(foreground_executor.background_executor());
@@ -314,11 +329,13 @@ impl WindowsPlatform {
             handle,
             window_resources,
             initial_windowing: RefCell::new(None),
+            pending_graphics: Cell::new(None),
             foreground_executor,
             text_system,
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
-            disable_direct_composition,
+            display_status_notification: RefCell::new(None),
+            disable_direct_composition: is_direct_composition_disabled(),
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
@@ -392,6 +409,8 @@ impl WindowsPlatform {
     /// Panics if graphics can't be initialized, since the app can't start. Starts headless if this
     /// process can't show windows, for example when started over SSH.
     fn connect_initially(&self) {
+        // Dropped if the app starts headless.
+        let pending_graphics = self.pending_graphics.take();
         #[cfg(test)]
         if matches!(
             *self.inner.state.graphics.borrow(),
@@ -411,12 +430,16 @@ impl WindowsPlatform {
             log::info!("starting headless: {error:#}");
             return;
         }
+        self.pending_graphics.set(pending_graphics);
         self.attach_gpu()
             .unwrap_or_else(|error| panic!("failed to initialize graphics: {error:#}"));
     }
 
     fn attach_gpu(&self) -> Result<()> {
-        let graphics = GraphicsSession::new(self.disable_direct_composition)?;
+        let graphics = match self.pending_graphics.take() {
+            Some(pending) => pending.finish()?,
+            None => GraphicsSession::new(self.disable_direct_composition)?,
+        };
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
         let device_monitor = graphics.device_monitor(move |recovered| {
@@ -442,7 +465,51 @@ impl WindowsPlatform {
         });
         *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
         self.begin_vsync_thread(device_monitor);
+        self.watch_display_status();
         Ok(())
+    }
+
+    /// Windows sends the current status right after the registration, then
+    /// every change.
+    fn watch_display_status(&self) {
+        let mut notification = self.display_status_notification.borrow_mut();
+        if notification.is_none() {
+            // SAFETY: The platform window receives broadcasts until unregistration.
+            *notification = unsafe {
+                RegisterPowerSettingNotification(
+                    HANDLE(self.handle.0),
+                    &GUID_SESSION_DISPLAY_STATUS,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+                .log_err()
+            };
+        }
+    }
+
+    /// Broadcasts the display status as Windows does.
+    #[cfg(test)]
+    pub(crate) fn broadcast_display_status_for_test(&self, status: MONITOR_DISPLAY_STATE) {
+        // `POWERBROADCAST_SETTING` with room for the 4-byte status.
+        #[repr(C)]
+        struct DisplayStatus {
+            power_setting: GUID,
+            data_length: u32,
+            data: MONITOR_DISPLAY_STATE,
+        }
+        let setting = DisplayStatus {
+            power_setting: GUID_SESSION_DISPLAY_STATUS,
+            data_length: 4,
+            data: status,
+        };
+        // SAFETY: The setting outlives this synchronous broadcast to the test's window.
+        unsafe {
+            SendMessageW(
+                self.handle,
+                WM_POWERBROADCAST,
+                Some(WPARAM(PBT_POWERSETTINGCHANGE as usize)),
+                Some(LPARAM(&raw const setting as isize)),
+            );
+        }
     }
 
     /// Stops vsync and releases the graphics session. No window may be open.
@@ -1595,6 +1662,15 @@ impl WindowsPlatformInner {
         if matches!(event, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
             self.wake_vsync();
         }
+        if event == PBT_POWERSETTINGCHANGE
+            // SAFETY: Windows supplies the setting for this broadcast only.
+            && let Some(on) = unsafe { session_display_on(lparam) }
+        {
+            // The vsync worker reports the new visibility to the windows.
+            self.windows.set_display_on(on);
+            self.wake_vsync();
+            return Some(1);
+        }
         let project: fn(&PlatformCallbacks) -> &Cell<Option<Box<dyn FnMut()>>> = match event {
             PBT_APMSUSPEND => |callbacks| &callbacks.system_sleep,
             PBT_APMRESUMEAUTOMATIC => |callbacks| &callbacks.system_wake,
@@ -1664,17 +1740,41 @@ fn saver_mode(enabled: bool) -> PowerMode {
     }
 }
 
-unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
-    let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
-    if setting.PowerSetting != GUID_POWER_SAVING_STATUS || setting.DataLength != 4 {
+/// Reads the 4-byte value of `setting` from a `PBT_POWERSETTINGCHANGE` broadcast.
+///
+/// # Safety
+///
+/// `lparam` must be null or the one Windows supplied, during its broadcast.
+unsafe fn power_setting(lparam: LPARAM, setting: GUID) -> Option<u32> {
+    // SAFETY: The caller passes a null or valid pointer.
+    let broadcast = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
+    if broadcast.PowerSetting != setting || broadcast.DataLength != 4 {
         return None;
     }
-    let data = unsafe {
-        std::ptr::addr_of!(setting.Data)
+    // SAFETY: `DataLength` says that 4 bytes follow, with no alignment promised.
+    Some(unsafe {
+        std::ptr::addr_of!(broadcast.Data)
             .cast::<u32>()
             .read_unaligned()
-    };
-    match data {
+    })
+}
+
+/// # Safety
+///
+/// As for [`power_setting`].
+unsafe fn session_display_on(lparam: LPARAM) -> Option<bool> {
+    // SAFETY: The caller upholds the contract of `power_setting`.
+    let state = unsafe { power_setting(lparam, GUID_SESSION_DISPLAY_STATUS)? };
+    // A dimmed display still shows the windows.
+    Some(MONITOR_DISPLAY_STATE(state as i32) != PowerMonitorOff)
+}
+
+/// # Safety
+///
+/// As for [`power_setting`].
+unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
+    // SAFETY: The caller upholds the contract of `power_setting`.
+    match unsafe { power_setting(lparam, GUID_POWER_SAVING_STATUS)? } {
         0 => Some(false),
         1 => Some(true),
         _ => None,
@@ -1693,6 +1793,10 @@ impl Drop for WindowsPlatform {
                 UnregisterSuspendResumeNotification(notification).log_err();
             }
             if let Some(notification) = self.power_saving_notification.borrow_mut().take() {
+                UnregisterPowerSettingNotification(notification).log_err();
+            }
+            if let Some(notification) = self.display_status_notification.borrow_mut().take() {
+                // SAFETY: notification was returned by RegisterPowerSettingNotification.
                 UnregisterPowerSettingNotification(notification).log_err();
             }
             DestroyWindow(self.handle)
@@ -1851,6 +1955,11 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
     Ok(ui_settings.AutoHideScrollBars()?)
 }
 
+fn is_direct_composition_disabled() -> bool {
+    std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
+        .is_ok_and(|value| value == "true" || value == "1")
+}
+
 /// Checks that this process can show windows in the session `environment` names.
 fn check_can_show_windows(environment: &GraphicalEnvironment) -> Result<()> {
     let current = GraphicalEnvironment::detect().session_id;
@@ -1999,6 +2108,62 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
         .to_vec()
     };
     Ok((username, password))
+}
+
+#[cfg(test)]
+mod pending_graphics_tests {
+    use anyhow::{Result, bail};
+    use gpui::{Platform as _, WindowingRequest};
+
+    use super::{PendingGraphics, WindowsPlatform};
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_windowed_platform_starts_with_the_graphics_session_created_beside_it() -> Result<()> {
+        use crate::graphics::WindowGraphics;
+        use anyhow::Context as _;
+
+        let platform = WindowsPlatform::new(false)?;
+        let pending = platform
+            .pending_graphics
+            .take()
+            .context("the session should be on its way before the app runs")?;
+        let session = pending.finish()?;
+        let ready = session.clone();
+        platform
+            .pending_graphics
+            .set(Some(PendingGraphics::spawn(move || Ok(ready))?));
+
+        platform.connect_initially();
+
+        let graphics = platform.inner.state.graphics.borrow().clone();
+        let Some(WindowGraphics::D3D11(used)) = graphics else {
+            bail!("the platform should have graphics");
+        };
+        assert!(used.same_session(&session));
+        Ok(())
+    }
+
+    #[test]
+    fn a_headless_start_drops_the_pending_graphics_session() -> Result<()> {
+        let platform = WindowsPlatform::for_window_tests()?;
+        platform.inner.state.graphics.take();
+        let (sender, created) = std::sync::mpsc::channel();
+        platform
+            .pending_graphics
+            .set(Some(PendingGraphics::spawn(move || {
+                sender.send(()).ok();
+                bail!("nobody waits for this session")
+            })?));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+
+        platform.connect_initially();
+
+        created.recv()?;
+        assert!(platform.pending_graphics.take().is_none());
+        assert!(!platform.is_windowed());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
