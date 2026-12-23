@@ -1197,19 +1197,20 @@ impl DirectWriteState {
     fn with_glyph_run<R>(
         &self,
         params: &RenderGlyphParams,
+        glyph_ids: &[u16],
         f: impl FnOnce(&DWRITE_GLYPH_RUN, Vector2) -> R,
     ) -> R {
         let font = &self.fonts[params.font_id.0];
-        let glyph_id = [params.glyph_id.0 as u16];
-        let advance = [0.0];
-        let offset = [DWRITE_GLYPH_OFFSET::default()];
+        let advances = SmallVec::<[f32; 8]>::from_elem(0.0, glyph_ids.len());
+        let offsets =
+            SmallVec::<[DWRITE_GLYPH_OFFSET; 8]>::from_elem(Default::default(), glyph_ids.len());
         let glyph_run = DWRITE_GLYPH_RUN {
             fontFace: ManuallyDrop::new(Some(unsafe { std::ptr::read(&***font.font_face) })),
             fontEmSize: params.font_size.as_f32() * params.scale_factor,
-            glyphCount: 1,
-            glyphIndices: glyph_id.as_ptr(),
-            glyphAdvances: advance.as_ptr(),
-            glyphOffsets: offset.as_ptr(),
+            glyphCount: glyph_ids.len() as u32,
+            glyphIndices: glyph_ids.as_ptr(),
+            glyphAdvances: advances.as_ptr(),
+            glyphOffsets: offsets.as_ptr(),
             isSideways: BOOL(0),
             bidiLevel: 0,
         };
@@ -1249,18 +1250,22 @@ impl DirectWriteState {
         Ok((rendering_mode, grid_fit_mode))
     }
 
+    /// Analyzes glyphs that all stand where the glyph of `params` does.
     fn glyph_analysis(
         &self,
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
+        glyph_ids: &[u16],
     ) -> Result<IDWriteGlyphRunAnalysis> {
+        #[cfg(test)]
+        tests::ANALYZED_GLYPHS.with_borrow_mut(|analyses| analyses.push(glyph_ids.len()));
         let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
         let antialias_mode = if params.subpixel_rendering {
             DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE
         } else {
             DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE
         };
-        self.with_glyph_run(params, |glyph_run, origin| unsafe {
+        self.with_glyph_run(params, glyph_ids, |glyph_run, origin| unsafe {
             Ok(components.factory.CreateGlyphRunAnalysis(
                 glyph_run,
                 None,
@@ -1279,8 +1284,8 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Vec<ColorLayer>> {
-        let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
-        self.with_glyph_run(params, |glyph_run, origin| {
+        let glyph_id = [params.glyph_id.0 as u16];
+        self.with_glyph_run(params, &glyph_id, |glyph_run, origin| {
             // todo: support formats other than COLR
             let color_runs = match unsafe {
                 components.factory.TranslateColorGlyphRun(
@@ -1305,17 +1310,13 @@ impl DirectWriteState {
                 if image_format != DWRITE_GLYPH_IMAGE_FORMATS_COLR {
                     continue;
                 }
-                let analysis = unsafe {
-                    components.factory.CreateGlyphRunAnalysis(
-                        &color_run.Base.glyphRun,
-                        None,
-                        rendering_mode,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                        grid_fit_mode,
-                        DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                        color_run.Base.baselineOriginX,
-                        color_run.Base.baselineOriginY,
-                    )?
+                let layer_run = &color_run.Base.glyphRun;
+                if layer_run.glyphCount == 0 {
+                    continue;
+                }
+                // SAFETY: The run has `glyphCount` glyphs and is valid until the next `MoveNext`.
+                let glyph_ids = unsafe {
+                    slice::from_raw_parts(layer_run.glyphIndices, layer_run.glyphCount as usize)
                 };
                 // A layer in the text color has no `runColor`, and color glyphs are
                 // rasterized without a text color.
@@ -1335,7 +1336,11 @@ impl DirectWriteState {
                         a: color.a,
                     }
                 };
-                layers.push(ColorLayer { color, analysis });
+                layers.extend(
+                    glyph_ids
+                        .iter()
+                        .map(|&glyph_id| ColorLayer { color, glyph_id }),
+                );
             }
             Ok(layers)
         })
@@ -1354,32 +1359,28 @@ impl DirectWriteState {
         } else {
             Vec::new()
         };
-        let monochrome = if color_layers.is_empty() {
-            Some(self.glyph_analysis(components, params)?)
+        // The first analysis of a glyph at a size is slow, because DirectWrite looks it up in the
+        // font cache of Windows, but looking up several glyphs costs little more than one. So the
+        // layers are measured together, which also leaves them ready for `rasterize_color`.
+        let glyph_ids = if color_layers.is_empty() {
+            SmallVec::<[u16; 16]>::from_slice(&[params.glyph_id.0 as u16])
         } else {
-            None
+            color_layers.iter().map(|layer| layer.glyph_id).collect()
         };
-        let analyses = monochrome
-            .iter()
-            .chain(color_layers.iter().map(|layer| &layer.analysis));
+        let analysis = self.glyph_analysis(components, params, &glyph_ids)?;
         let texture_type = if params.subpixel_rendering {
             DWRITE_TEXTURE_CLEARTYPE_3x1
         } else {
             DWRITE_TEXTURE_ALIASED_1x1
         };
-
-        let mut union: Option<Bounds<DevicePixels>> = None;
-        for analysis in analyses {
-            let rect = unsafe { analysis.GetAlphaTextureBounds(texture_type)? };
-            let bounds = Bounds::from_corners(
-                point(rect.left.into(), rect.top.into()),
-                point(rect.right.into(), rect.bottom.into()),
-            );
-            if !bounds.is_empty() {
-                union = Some(union.map_or(bounds, |union| union.union(&bounds)));
-            }
+        let rect = unsafe { analysis.GetAlphaTextureBounds(texture_type)? };
+        let mut bounds: Bounds<DevicePixels> = Bounds::from_corners(
+            point(rect.left.into(), rect.top.into()),
+            point(rect.right.into(), rect.bottom.into()),
+        );
+        if bounds.is_empty() {
+            bounds = Bounds::default();
         }
-        let bounds = union.unwrap_or_default();
         const MAX_HANDOFF_PIXELS: i64 = 256 * 256;
         const MAX_HANDOFF_LAYERS: usize = 64;
         let pixels = i64::from(bounds.size.width.0) * i64::from(bounds.size.height.0);
@@ -1390,9 +1391,10 @@ impl DirectWriteState {
             Some(MeasuredGlyph {
                 params: params.clone(),
                 bounds,
-                analysis: match monochrome {
-                    Some(analysis) => GlyphAnalysis::Monochrome(analysis),
-                    None => GlyphAnalysis::Color(color_layers),
+                analysis: if color_layers.is_empty() {
+                    GlyphAnalysis::Monochrome(analysis)
+                } else {
+                    GlyphAnalysis::Color(color_layers)
                 },
             })
         } else {
@@ -1428,11 +1430,11 @@ impl DirectWriteState {
                 _ => self.color_layers(components, params).unwrap_or_default(),
             };
             if !layers.is_empty()
-                && let Ok(bitmap) = self.rasterize_color(layers, glyph_bounds)
+                && let Ok(bitmap) = self.rasterize_color(components, params, layers, glyph_bounds)
             {
                 return Ok((glyph_bounds.size, bitmap));
             }
-            let analysis = self.glyph_analysis(components, params)?;
+            let analysis = self.glyph_analysis(components, params, &[params.glyph_id.0 as u16])?;
             let mask = self.rasterize_monochrome(analysis, params, glyph_bounds)?;
             let pixels = mask
                 .into_iter()
@@ -1442,7 +1444,7 @@ impl DirectWriteState {
         }
         let analysis = match analysis {
             Some(GlyphAnalysis::Monochrome(analysis)) => analysis,
-            _ => self.glyph_analysis(components, params)?,
+            _ => self.glyph_analysis(components, params, &[params.glyph_id.0 as u16])?,
         };
         let mask = self.rasterize_monochrome(analysis, params, glyph_bounds)?;
         Ok((glyph_bounds.size, mask))
@@ -1514,6 +1516,8 @@ impl DirectWriteState {
 
     fn rasterize_color(
         &self,
+        components: &DirectWriteComponents,
+        params: &RenderGlyphParams,
         layers: Vec<ColorLayer>,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
@@ -1521,11 +1525,9 @@ impl DirectWriteState {
         let rendering_params = system_font_rendering_params();
         let mut coverage = Vec::new();
         for layer in layers {
-            let layer_bounds = unsafe {
-                layer
-                    .analysis
-                    .GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)?
-            };
+            let analysis = self.glyph_analysis(components, params, &[layer.glyph_id])?;
+            let layer_bounds =
+                unsafe { analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)? };
             let layer_size = size(
                 layer_bounds.right - layer_bounds.left,
                 layer_bounds.bottom - layer_bounds.top,
@@ -1536,7 +1538,7 @@ impl DirectWriteState {
             coverage.clear();
             coverage.resize((layer_size.width * layer_size.height) as usize, 0);
             unsafe {
-                layer.analysis.CreateAlphaTexture(
+                analysis.CreateAlphaTexture(
                     DWRITE_TEXTURE_ALIASED_1x1,
                     &layer_bounds,
                     &mut coverage,
@@ -1640,7 +1642,7 @@ enum GlyphAnalysis {
 
 struct ColorLayer {
     color: Rgba,
-    analysis: IDWriteGlyphRunAnalysis,
+    glyph_id: u16,
 }
 
 struct ColorGlyphBitmap {
@@ -2824,20 +2826,26 @@ mod tests {
         DirectWriteTextSystem, FontTable, get_font_names_from_collection,
         get_typographic_names_from_collection,
     };
-    use std::{borrow::Cow, sync::Arc};
+    use std::{borrow::Cow, cell::RefCell, sync::Arc};
 
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::{Context, Result};
     use gpui::{
-        Font, FontFallbacks, FontRun, FontStyle, FontWeight, GlyphId, PlatformTextSystem,
-        RenderGlyphParams, px,
+        Bounds, DevicePixels, Font, FontFallbacks, FontRun, FontStyle, FontWeight, GlyphId,
+        PlatformTextSystem, RenderGlyphParams, point, px,
     };
     use windows::{
         Win32::Graphics::DirectWrite::{
-            DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
+            DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_TEXTURE_ALIASED_1x1,
+            DWRITE_UNICODE_RANGE,
         },
         core::{IUnknown, Interface},
     };
+
+    thread_local! {
+        /// How many glyphs each glyph run analysis of this thread got.
+        pub(super) static ANALYZED_GLYPHS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
 
     #[test]
     fn unshaped_lines_preserve_cursor_boundaries() -> Result<()> {
@@ -3085,6 +3093,50 @@ mod tests {
         let font = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
         system.add_fonts(vec![Cow::Borrowed(font)])?;
         assert!(system.state.read().measured.lock().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn layers_of_a_color_glyph_are_measured_in_one_analysis() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&gpui::font("Segoe UI Emoji"))?;
+        for (ch, font_size) in [('\u{1f600}', 20.), ('\u{1f389}', 28.3), ('\u{1f525}', 72.)] {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: system.glyph_for_char(font_id, ch).unwrap(),
+                font_size: px(font_size),
+                scale_factor: 1.,
+                subpixel_variant: point(1, 0),
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            ANALYZED_GLYPHS.take();
+            let bounds = system.glyph_raster_bounds(&params)?;
+            let analyses = ANALYZED_GLYPHS.take();
+            assert!(
+                matches!(analyses[..], [layers] if layers > 1),
+                "{analyses:?}"
+            );
+
+            let state = system.state.read();
+            let layers = state.color_layers(&system.components, &params)?;
+            assert_eq!(layers.len(), analyses[0]);
+            let mut union: Option<Bounds<DevicePixels>> = None;
+            for layer in &layers {
+                let analysis =
+                    state.glyph_analysis(&system.components, &params, &[layer.glyph_id])?;
+                let rect = unsafe { analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)? };
+                let layer = Bounds::from_corners(
+                    point(rect.left.into(), rect.top.into()),
+                    point(rect.right.into(), rect.bottom.into()),
+                );
+                if !layer.is_empty() {
+                    union = Some(union.map_or(layer, |union| union.union(&layer)));
+                }
+            }
+            assert_eq!(Some(bounds), union);
+        }
         Ok(())
     }
 
